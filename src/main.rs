@@ -15,12 +15,13 @@ mod watch;
 use commands::{Command, Intent};
 use files::FileIndex;
 use history::{SessionHeaderMeta, StatusCardMeta};
-use live::LiveConnection;
+use live::{DispatchError, LiveConnection};
 use models::{ContextUsage, ModelChoice};
 use overlay::{
     ActivityInspector, CatalogPickerOverlay, Overlay, OverlayResult, ProjectChoice,
     ProjectPickerOverlay, ThreadPickerOverlay,
 };
+use requests::{Input, PendingRequests, Request, RequestTrigger, Response, ResponseOutcome};
 use skills::SkillIndex;
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -41,6 +42,7 @@ struct Session {
     output: Output,
     sink: Option<HistorySink>,
     watch: Option<Watch>,
+    pending_requests: PendingRequests,
     next_model: Option<ModelChoice>,
     context_usage: Option<ContextUsage>,
     theme: Theme,
@@ -57,6 +59,7 @@ impl Session {
             output,
             sink,
             watch: None,
+            pending_requests: PendingRequests::default(),
             next_model: None,
             context_usage: None,
             theme,
@@ -213,6 +216,15 @@ impl Session {
         } else {
             active.map_or_else(|| "idle".to_owned(), |t| t.status.clone())
         };
+        let pending = active.and_then(|thread| {
+            self.pending_requests
+                .current(&thread.thread_id, &watch_hud.pending_requests)
+        });
+        let auto_open_request = active.is_some_and(|thread| {
+            self.pending_requests
+                .automatic(&thread.thread_id, &watch_hud.pending_requests)
+                .is_some()
+        });
         let running = watch_hud.active
             && !matches!(
                 status.as_str(),
@@ -233,11 +245,8 @@ impl Session {
             activity: watch_hud.activity,
             streaming_preview: watch_hud.streaming_preview,
             queued_prompts: watch_hud.queued_prompts,
-            pending_request_id: watch_hud
-                .pending_request
-                .as_ref()
-                .map(|r| r.id().to_owned()),
-            pending_request_summary: watch_hud.pending_request.as_ref().map(|r| {
+            auto_open_request,
+            pending_request_summary: pending.map(|r| {
                 r.summary()
                     .lines()
                     .next()
@@ -375,7 +384,7 @@ impl Session {
                     runtime_mode: active.and_then(|t| t.runtime_mode.as_deref()),
                     activity_count,
                     queued_count: hud.queued_prompts.len(),
-                    pending_requests: usize::from(hud.pending_request_id.is_some()),
+                    pending_requests: usize::from(hud.pending_request_summary.is_some()),
                 };
                 self.output
                     .lines(history::status_card(&meta, ui.terminal_width(), self.theme));
@@ -790,59 +799,130 @@ impl Session {
         Ok(())
     }
 
-    fn resolve_request(
-        &self,
+    fn handle_request(
+        &mut self,
         ui: &mut Ui,
-        request: &requests::Request,
-        from_watch: bool,
+        trigger: RequestTrigger,
         project_open: bool,
     ) -> t3::Result<bool> {
         let Some(active) = &self.active else {
             return Ok(false);
         };
-        let response = if ui.is_interactive() {
-            let mut overlay = Overlay::from_request(request);
-            match ui.run_overlay(&mut overlay, || self.hud_state(project_open))? {
-                OverlayResult::Approval(resp) | OverlayResult::Question(resp) => resp,
-                _ => return Ok(false),
+        let thread_id = &active.thread_id;
+        let live = self
+            .watch
+            .as_ref()
+            .map(Watch::pending_requests)
+            .unwrap_or_default();
+        let selection = self.pending_requests.select(
+            thread_id,
+            &live,
+            trigger,
+            LiveConnection::pending_requests,
+        )?;
+        if let Some(id) = selection.resolved.as_deref() {
+            if let Some(watch) = self.watch.as_ref() {
+                watch.mark_request_resolved(id);
             }
-        } else {
-            self.output.line(format_args!("\n{}", request.summary()));
-            match request.response_plain(&self.output, || self.status_summary())? {
-                requests::Input::Answer(response) => response,
-                requests::Input::Back => return Ok(false),
-                requests::Input::Stop => {
-                    self.stop()?;
-                    return Ok(true);
-                }
+            self.output.lines(history::info_line(
+                "That request is no longer pending.",
+                self.theme,
+            ));
+        }
+        let Some(request) = selection.request else {
+            return Ok(false);
+        };
+        let id = request.id();
+        let response = match self.read_request(ui, &request, project_open)? {
+            Input::Answer(response) => response,
+            Input::Back => {
+                self.pending_requests.defer(thread_id, id);
+                return Ok(true);
+            }
+            Input::Stop => {
+                self.stop()?;
+                return Ok(true);
             }
         };
 
-        if from_watch && let Some(watch) = &self.watch {
-            let pending = match watch.still_pending(request.id()) {
-                Some(pending) => pending,
-                None => LiveConnection::pending_requests(&active.thread_id)?
-                    .iter()
-                    .any(|candidate| candidate.id() == request.id()),
-            };
-            if !pending {
-                watch.mark_answered(request.id());
-                self.output.lines(history::info_line(
-                    "That request is no longer pending.",
-                    self.theme,
-                ));
-                return Ok(true);
+        let outcome = self.pending_requests.respond(
+            thread_id,
+            id,
+            response,
+            LiveConnection::pending_requests,
+            LiveConnection::respond,
+        );
+        let notice = match outcome {
+            ResponseOutcome::Accepted | ResponseOutcome::Resolved => {
+                if let Some(watch) = self.watch.as_ref() {
+                    watch.mark_request_resolved(id);
+                }
+                if matches!(outcome, ResponseOutcome::Accepted) {
+                    "Response accepted by T3 Code."
+                } else {
+                    "That request is no longer pending."
+                }
             }
-        }
-        LiveConnection::respond(&active.thread_id, request.id(), response)?;
-        if let Some(watch) = &self.watch {
-            watch.mark_answered(request.id());
-        }
-        self.output.lines(history::info_line(
-            "Response accepted by T3 Code.",
-            self.theme,
-        ));
+            ResponseOutcome::CheckFailed(error) => {
+                return Err(format!(
+                    "Could not check the pending request. Use /requests to retry. {error}"
+                )
+                .into());
+            }
+            ResponseOutcome::SendFailed(DispatchError::Unconfirmed(error)) => {
+                return Err(format!("T3 Code did not confirm delivery of the response. Use /requests to check and retry. {error}").into());
+            }
+            ResponseOutcome::SendFailed(DispatchError::BeforeSend(error)) => {
+                return Err(format!(
+                    "Could not send the response. Use /requests to retry. {error}"
+                )
+                .into());
+            }
+            ResponseOutcome::SendFailed(error @ DispatchError::Rejected(_)) => {
+                return Err(error.into());
+            }
+        };
+        self.output.lines(history::info_line(notice, self.theme));
         Ok(true)
+    }
+
+    fn read_request(
+        &self,
+        ui: &mut Ui,
+        request: &Request,
+        project_open: bool,
+    ) -> t3::Result<Input<Response>> {
+        let saved = self.active.as_ref().and_then(|thread| {
+            self.pending_requests
+                .saved_response(&thread.thread_id, request.id())
+        });
+        if !ui.is_interactive() {
+            self.output.line(format_args!("\n{}", request.summary()));
+            return match saved {
+                Some(response) => Ok(
+                    match requests::retry_plain(&self.output, || self.status_summary())? {
+                        Input::Answer(()) => Input::Answer(response.clone()),
+                        Input::Back => Input::Back,
+                        Input::Stop => Input::Stop,
+                    },
+                ),
+                None => request.response_plain(&self.output, || self.status_summary()),
+            };
+        }
+
+        let mut overlay = if saved.is_some() {
+            Overlay::retry_request(request)
+        } else {
+            Overlay::from_request(request)
+        };
+        let result = ui.run_overlay(&mut overlay, || self.hud_state(project_open))?;
+        Ok(match (saved, result) {
+            (Some(response), OverlayResult::RetryResponse) => Input::Answer(response.clone()),
+            (None, OverlayResult::Approval(response) | OverlayResult::Question(response)) => {
+                Input::Answer(response)
+            }
+            _ => Input::Back,
+        })
     }
 
     fn draft_key(&self) -> DraftKey {
@@ -937,20 +1017,10 @@ fn run() -> t3::Result<()> {
     let mut prompt_history = PromptHistory::default();
     let mut file_index = FileIndex::new(session.project.clone());
     let mut skill_index = SkillIndex::new(session.project.clone(), session.active_provider());
-    let mut deferred_request_id: Option<String> = None;
 
     loop {
         file_index.set_root(session.project.clone());
         skill_index.set_context(session.project.clone(), session.active_provider());
-        let active_req_id = session
-            .watch
-            .as_ref()
-            .and_then(|w| w.request())
-            .map(|r| r.id().to_owned());
-        if active_req_id != deferred_request_id {
-            deferred_request_id = None;
-        }
-
         let draft = drafts.entry(session.draft_key()).or_default();
         let placeholder = if project_open {
             "Ask Penguins anything… (/ commands, $ skills, @ files)"
@@ -965,7 +1035,6 @@ fn run() -> t3::Result<()> {
             &mut file_index,
             &mut skill_index,
             &mut prompt_history,
-            deferred_request_id.as_deref(),
         )?;
 
         let (line, command_mode) = match action {
@@ -980,7 +1049,6 @@ fn run() -> t3::Result<()> {
                     &mut file_index,
                     &mut skill_index,
                     &mut prompt_history,
-                    None,
                 )? {
                     Action::Submit(line) => (line, true),
                     Action::OpenThreadPicker => {
@@ -1005,15 +1073,10 @@ fn run() -> t3::Result<()> {
                 }
             }
             Action::OpenRequest => {
-                if let Some(request) = session.watch.as_ref().and_then(Watch::request) {
-                    let req_id = request.id().to_owned();
-                    match session.resolve_request(&mut ui, &request, true, project_open) {
-                        Ok(true) => deferred_request_id = None,
-                        Ok(false) => deferred_request_id = Some(req_id),
-                        Err(error) => {
-                            output.lines(history::error_line(&error.to_string(), theme));
-                        }
-                    }
+                if let Err(error) =
+                    session.handle_request(&mut ui, RequestTrigger::Automatic, project_open)
+                {
+                    output.lines(history::error_line(&error.to_string(), theme));
                 }
                 continue;
             }
@@ -1062,35 +1125,25 @@ fn run() -> t3::Result<()> {
         let explicit_request =
             matches!(intent, Intent::Command(entry, "") if entry.command == Command::Requests);
         if explicit_request || !is_command {
-            let mut pending = session.watch.as_ref().and_then(Watch::request);
-            let from_watch = pending.is_some();
-            if explicit_request
-                && pending.is_none()
-                && let Some(active) = &session.active
-            {
-                match LiveConnection::pending_requests(&active.thread_id) {
-                    Ok(requests) => pending = requests.into_iter().next(),
-                    Err(error) => {
-                        output.lines(history::error_line(&error.to_string(), theme));
-                        continue;
-                    }
+            let trigger = if explicit_request {
+                RequestTrigger::Explicit
+            } else {
+                RequestTrigger::Send
+            };
+            match session.handle_request(&mut ui, trigger, project_open) {
+                Ok(true) => continue,
+                Err(error) => {
+                    output.lines(history::error_line(&error.to_string(), theme));
+                    continue;
                 }
-            }
-            if let Some(request) = pending {
-                let req_id = request.id().to_owned();
-                match session.resolve_request(&mut ui, &request, from_watch, project_open) {
-                    Ok(true) => deferred_request_id = None,
-                    Ok(false) => deferred_request_id = Some(req_id),
-                    Err(error) => output.lines(history::error_line(&error.to_string(), theme)),
+                Ok(false) if explicit_request => {
+                    output.lines(history::info_line(
+                        "No pending approval or question.",
+                        theme,
+                    ));
+                    continue;
                 }
-                continue;
-            }
-            if explicit_request {
-                output.lines(history::info_line(
-                    "No pending approval or question.",
-                    theme,
-                ));
-                continue;
+                Ok(false) => {}
             }
         }
 

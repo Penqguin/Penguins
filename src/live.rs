@@ -1,11 +1,12 @@
 use crate::models::{self, ContextTracker, ContextUsage, ModelChoice};
-use crate::requests::{Request, Requests, Response};
+use crate::requests::{Request, RequestSnapshot, Requests, Response};
 use crate::skills::{Skill, merge_skills};
 use crate::t3::{Project, ReadSession, Result};
 use crate::{one_line, terminal_text};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -81,6 +82,28 @@ pub enum LiveEvent {
     SelectedModel(String),
 }
 
+#[derive(Debug)]
+pub(crate) enum DispatchError {
+    BeforeSend(Box<dyn std::error::Error>),
+    Rejected(String),
+    Unconfirmed(Box<dyn std::error::Error>),
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeSend(error) => error.fmt(formatter),
+            Self::Rejected(message) => formatter.write_str(message),
+            Self::Unconfirmed(error) => write!(
+                formatter,
+                "T3 Code did not confirm the command. Check the thread before trying again. {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
 impl LiveConnection {
     pub fn open() -> Result<Self> {
         let endpoint = local_endpoint()?;
@@ -94,7 +117,11 @@ impl LiveConnection {
         })
     }
 
-    pub fn respond(thread_id: &str, request_id: &str, response: Response) -> Result<()> {
+    pub fn respond(
+        thread_id: &str,
+        request_id: &str,
+        response: Response,
+    ) -> std::result::Result<(), DispatchError> {
         let mut command = json!({
             "type": "runtime-request.respond",
             "threadId": thread_id,
@@ -113,7 +140,8 @@ impl LiveConnection {
             "threadId": thread_id,
             "runId": run_id,
             "holdQueue": true,
-        }))
+        }))?;
+        Ok(())
     }
 
     pub fn set_model(thread_id: &str, model: &ModelChoice) -> Result<()> {
@@ -121,7 +149,8 @@ impl LiveConnection {
             "type": "thread.model-selection.set",
             "threadId": thread_id,
             "modelSelection": { "instanceId": model.instance_id, "model": model.slug },
-        }))
+        }))?;
+        Ok(())
     }
 
     pub fn models() -> Result<Vec<ModelChoice>> {
@@ -129,15 +158,16 @@ impl LiveConnection {
     }
 
     pub fn thread_usage(thread_id: &str) -> Result<Option<ContextUsage>> {
-        let snapshot = Self::thread_snapshot(thread_id)?;
+        let snapshot = Self::thread_snapshot(thread_id, true)?;
         Ok(ContextTracker::default().observe(&snapshot).flatten())
     }
 
-    fn dispatch(mut command: Value) -> Result<()> {
-        command["commandId"] = json!(crate::t3::command_id()?);
-        let endpoint = local_endpoint()?;
-        let auth = ReadSession::issue_for("orchestration:operate", "5m")?;
-        let mut socket = connect(&endpoint, &auth)?;
+    fn dispatch(mut command: Value) -> std::result::Result<(), DispatchError> {
+        command["commandId"] = json!(crate::t3::command_id().map_err(DispatchError::BeforeSend)?);
+        let endpoint = local_endpoint().map_err(DispatchError::BeforeSend)?;
+        let auth = ReadSession::issue_for("orchestration:operate", "5m")
+            .map_err(DispatchError::BeforeSend)?;
+        let mut socket = connect(&endpoint, &auth).map_err(DispatchError::BeforeSend)?;
         send(
             &mut socket,
             json!({
@@ -147,45 +177,35 @@ impl LiveConnection {
                 "payload": command,
                 "headers": [],
             }),
-        )?;
+        )
+        .map_err(DispatchError::Unconfirmed)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             let message = match socket.read() {
                 Err(Error::Io(error)) if is_timeout(&error) => continue,
-                result => result?,
+                result => result.map_err(|error| DispatchError::Unconfirmed(error.into()))?,
             };
             let Message::Text(text) = message else {
                 continue;
             };
-            let decoded: Value = serde_json::from_str(&text)?;
+            let decoded: Value = serde_json::from_str(&text)
+                .map_err(|error| DispatchError::Unconfirmed(error.into()))?;
             for frame in frames(&decoded) {
                 if frame["requestId"] != "1" || frame["_tag"] != "Exit" {
                     continue;
                 }
-                if frame["exit"]["_tag"] == "Success" {
-                    return Ok(());
-                }
-                let message = frame["exit"]["cause"]
-                    .as_array()
-                    .and_then(|cause| {
-                        cause
-                            .iter()
-                            .find_map(|item| item["error"]["message"].as_str())
-                    })
-                    .unwrap_or("T3 Code rejected the command.");
-                return Err(message.to_owned().into());
+                return dispatch_confirmation(&frame["exit"]);
             }
         }
-        Err("T3 Code did not confirm the command. Check the thread before trying again.".into())
+        Err(DispatchError::Unconfirmed("Confirmation timed out.".into()))
     }
 
-    pub fn pending_requests(thread_id: &str) -> Result<Vec<Request>> {
-        let snapshot = Self::thread_snapshot(thread_id)?;
-        Ok(Requests::default().update(&snapshot).unwrap_or_default())
+    pub fn pending_requests(thread_id: &str) -> Result<RequestSnapshot> {
+        Requests::snapshot(&Self::thread_snapshot(thread_id, false)?)
     }
 
     pub fn thread_activity(thread_id: &str) -> Result<Vec<ActivityItem>> {
-        let snapshot = Self::thread_snapshot(thread_id)?;
+        let snapshot = Self::thread_snapshot(thread_id, true)?;
         let mut items: Vec<ActivityItem> = snapshot["projection"]["turnItems"]
             .as_array()
             .into_iter()
@@ -196,10 +216,10 @@ impl LiveConnection {
         Ok(items)
     }
 
-    fn thread_snapshot(thread_id: &str) -> Result<Value> {
+    fn thread_snapshot(thread_id: &str, accept_bounded_snapshot: bool) -> Result<Value> {
         let mut connection = Self::open()?;
         let socket = connection.first_socket.as_mut().unwrap();
-        subscribe(socket, thread_id)?;
+        subscribe(socket, thread_id, accept_bounded_snapshot)?;
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             let message = match socket.read() {
@@ -334,6 +354,26 @@ impl LiveConnection {
         }
         Err("Timed out reading T3 Code server configuration.".into())
     }
+}
+
+fn dispatch_confirmation(exit: &Value) -> std::result::Result<(), DispatchError> {
+    if exit["_tag"] == "Success" {
+        return Ok(());
+    }
+    if exit["_tag"] == "Failure"
+        && let Some(cause) = exit["cause"].as_array()
+        && !cause.is_empty()
+        && cause.iter().all(|item| item["_tag"] == "Fail")
+    {
+        let message = cause
+            .iter()
+            .find_map(|item| item["error"]["message"].as_str())
+            .unwrap_or("T3 Code rejected the command.");
+        return Err(DispatchError::Rejected(message.to_owned()));
+    }
+    Err(DispatchError::Unconfirmed(
+        "T3 Code returned no definitive command result.".into(),
+    ))
 }
 
 pub fn extract_server_skills(
@@ -587,7 +627,7 @@ fn read_turn<W: FnMut(LiveEvent) -> io::Result<()>>(
     pause: &mut impl FnMut(&str) -> Result<bool>,
     requests: &mut impl FnMut(Vec<Request>) -> io::Result<()>,
 ) -> Result<Option<String>> {
-    subscribe(socket, thread_id)?;
+    subscribe(socket, thread_id, true)?;
 
     let mut last_frame = Instant::now();
     let mut ping_outstanding = false;
@@ -649,14 +689,18 @@ fn read_turn<W: FnMut(LiveEvent) -> io::Result<()>>(
     Ok(None)
 }
 
-fn subscribe(socket: &mut WebSocket<TcpStream>, thread_id: &str) -> Result<()> {
+fn subscribe(
+    socket: &mut WebSocket<TcpStream>,
+    thread_id: &str,
+    accept_bounded_snapshot: bool,
+) -> Result<()> {
     send(
         socket,
         json!({
             "_tag": "Request",
             "id": "1",
             "tag": "orchestration.subscribeThread",
-            "payload": { "threadId": thread_id, "acceptBoundedSnapshot": true },
+            "payload": { "threadId": thread_id, "acceptBoundedSnapshot": accept_bounded_snapshot },
             "headers": [],
         }),
     )
@@ -943,6 +987,25 @@ impl<'a, W: FnMut(LiveEvent) -> io::Result<()>> Reply<'a, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_dispatch_is_unconfirmed_but_typed_rejection_is_definitive() {
+        let interrupted = json!({"_tag": "Failure", "cause": [{"_tag": "Interrupt"}]});
+        assert!(matches!(
+            dispatch_confirmation(&interrupted),
+            Err(DispatchError::Unconfirmed(_))
+        ));
+        let rejected = json!({
+            "_tag": "Failure",
+            "cause": [{"_tag": "Fail", "error": {"message": "The request is already resolved."}}]
+        });
+        assert!(
+            matches!(dispatch_confirmation(&rejected), Err(DispatchError::Rejected(reason)) if reason == "The request is already resolved.")
+        );
+        assert!(
+            dispatch_confirmation(&json!({"_tag": "Success", "value": {"sequence": 4}})).is_ok()
+        );
+    }
 
     #[test]
     fn live_reply_appends_changes_and_ignores_replayed_text() {

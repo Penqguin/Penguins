@@ -28,5 +28,8 @@ One run of the agent in a T3 Code thread. It can continue while Penguins is clos
 **Pending request**  
 A request within a turn for the user to make an approval decision or answer a question.
 
+**Deferred request**\
+A pending request whose prompt the user has dismissed in Penguins. It remains pending in T3 Code until resolved and can be reopened without losing the Draft.
+
 **Queued follow-up**  
 A message T3 Code has accepted for a later turn in the same thread.

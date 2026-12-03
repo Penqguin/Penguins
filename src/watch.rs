@@ -25,7 +25,7 @@ pub struct WatchHud {
     pub activity: Option<String>,
     pub streaming_preview: Option<Line<'static>>,
     pub queued_prompts: Vec<String>,
-    pub pending_request: Option<Request>,
+    pub pending_requests: Vec<Request>,
 }
 
 pub struct Watch {
@@ -134,7 +134,7 @@ impl Watch {
             activity: progress.current_activity.clone(),
             streaming_preview: progress.streaming_preview.clone(),
             queued_prompts: progress.queued_prompts.iter().cloned().collect(),
-            pending_request: progress.requests.first().cloned(),
+            pending_requests: progress.requests.clone(),
         }
     }
 
@@ -150,24 +150,18 @@ impl Watch {
         self.progress.lock().unwrap().status.clone()
     }
 
-    pub fn request(&self) -> Option<Request> {
-        self.progress.lock().unwrap().requests.first().cloned()
+    pub fn pending_requests(&self) -> Vec<Request> {
+        self.progress.lock().unwrap().requests.clone()
     }
 
     pub fn activity_log(&self) -> Vec<ActivityItem> {
         self.progress.lock().unwrap().activity_log.clone()
     }
 
-    pub fn mark_answered(&self, id: &str) {
+    pub fn mark_request_resolved(&self, id: &str) {
         let mut progress = self.progress.lock().unwrap();
         progress.requests.retain(|request| request.id() != id);
         progress.answered.insert(id.to_owned());
-    }
-
-    pub fn still_pending(&self, id: &str) -> Option<bool> {
-        let progress = self.progress.lock().unwrap();
-        (progress.outstanding > 0)
-            .then(|| progress.requests.iter().any(|request| request.id() == id))
     }
 }
 

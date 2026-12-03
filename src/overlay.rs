@@ -40,6 +40,7 @@ pub enum ProjectChoice {
 pub enum OverlayResult {
     Approval(Response),
     Question(Response),
+    RetryResponse,
     Thread(String),
     Project(ProjectChoice),
     Skill(String),
@@ -50,6 +51,7 @@ pub enum OverlayResult {
 pub enum Overlay {
     Approval(ApprovalOverlay),
     Question(Box<QuestionOverlay>),
+    Retry(ApprovalOverlay),
     ThreadPicker(ThreadPickerOverlay),
     ProjectPicker(ProjectPickerOverlay),
     SkillPicker(CatalogPickerOverlay),
@@ -77,9 +79,30 @@ impl Overlay {
         }
     }
 
+    pub fn retry_request(request: &Request) -> Self {
+        Self::Retry(ApprovalOverlay {
+            title: " Retry response ".into(),
+            prompt: Some(request.summary()),
+            reason: None,
+            options: vec![
+                Decision {
+                    decision: "defer".into(),
+                    label: "Return to draft".into(),
+                    warning: None,
+                },
+                Decision {
+                    decision: "retry".into(),
+                    label: "Retry saved response".into(),
+                    warning: None,
+                },
+            ],
+            selected: 0,
+        })
+    }
+
     pub fn desired_height(&self, width: u16, max_height: u16) -> u16 {
         match self {
-            Self::Approval(o) => o.desired_height(width, max_height),
+            Self::Approval(o) | Self::Retry(o) => o.desired_height(width, max_height),
             Self::Question(o) => o.desired_height(width, max_height),
             Self::ThreadPicker(o) => o.desired_height(max_height),
             Self::ProjectPicker(o) => o.desired_height(max_height),
@@ -93,6 +116,13 @@ impl Overlay {
                 OverlayOutcome::Continue => OverlayOutcome::Continue,
                 OverlayOutcome::Submit(r) => OverlayOutcome::Submit(OverlayResult::Approval(r)),
                 OverlayOutcome::Cancel => OverlayOutcome::Cancel,
+            },
+            Self::Retry(o) => match o.handle_key(key) {
+                OverlayOutcome::Continue => OverlayOutcome::Continue,
+                OverlayOutcome::Submit(Response::Decision(choice)) if choice == "retry" => {
+                    OverlayOutcome::Submit(OverlayResult::RetryResponse)
+                }
+                _ => OverlayOutcome::Cancel,
             },
             Self::Question(o) => match o.handle_key(key) {
                 OverlayOutcome::Continue => OverlayOutcome::Continue,
@@ -124,7 +154,7 @@ impl Overlay {
 
     pub fn render(&self, area: Rect, frame: &mut Frame<'_>, theme: Theme) {
         match self {
-            Self::Approval(o) => o.render(area, frame, theme),
+            Self::Approval(o) | Self::Retry(o) => o.render(area, frame, theme),
             Self::Question(o) => o.render(area, frame, theme),
             Self::ThreadPicker(o) => o.render(area, frame, theme),
             Self::ProjectPicker(o) => o.render(area, frame, theme),
@@ -134,7 +164,7 @@ impl Overlay {
 }
 
 pub struct ApprovalOverlay {
-    kind: String,
+    title: String,
     prompt: Option<String>,
     reason: Option<String>,
     options: Vec<Decision>,
@@ -152,7 +182,7 @@ impl ApprovalOverlay {
             .filter(|opts| !opts.is_empty())
             .unwrap_or_else(default_decisions);
         Self {
-            kind,
+            title: format!(" Approval required · {} ", one_line(&kind)),
             prompt,
             reason,
             options,
@@ -242,13 +272,12 @@ impl ApprovalOverlay {
     }
 
     pub fn render(&self, area: Rect, frame: &mut Frame<'_>, theme: Theme) {
-        let title = format!(" Approval required · {} ", one_line(&self.kind));
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .padding(Padding::horizontal(1))
             .border_style(theme.warning())
-            .title(Span::styled(title, theme.warning_bold()));
+            .title(Span::styled(self.title.as_str(), theme.warning_bold()));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.height == 0 || inner.width == 0 {
@@ -1559,6 +1588,23 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn retry_overlay_requires_selecting_the_retry_option() {
+        let request = Request::UserInputRequest {
+            id: "question".into(),
+            questions: vec![],
+        };
+        let mut overlay = Overlay::retry_request(&request);
+        assert!(matches!(
+            overlay.handle_key(key(KeyCode::Enter)),
+            OverlayOutcome::Cancel
+        ));
+        assert!(matches!(
+            overlay.handle_key(key(KeyCode::Char('2'))),
+            OverlayOutcome::Submit(OverlayResult::RetryResponse)
+        ));
     }
 
     #[test]

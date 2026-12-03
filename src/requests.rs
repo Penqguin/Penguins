@@ -1,3 +1,7 @@
+mod pending;
+
+pub(crate) use pending::{PendingRequests, RequestTrigger, ResponseOutcome};
+
 use crate::ui::Output;
 use crate::{one_line, terminal_text};
 use serde::Deserialize;
@@ -24,7 +28,7 @@ pub enum Request {
     },
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Response {
     Decision(String),
     Answers(Map<String, Value>),
@@ -34,6 +38,21 @@ pub enum Input<T> {
     Answer(T),
     Back,
     Stop,
+}
+
+pub fn retry_plain(output: &Output, status: impl Fn() -> String) -> crate::t3::Result<Input<()>> {
+    loop {
+        match readline(
+            "Type /retry to retry the saved response, or /back",
+            "",
+            &status,
+        )? {
+            Input::Answer(value) if value.trim() == "/retry" => return Ok(Input::Answer(())),
+            Input::Answer(_) => output.line("Use /retry or /back."),
+            Input::Back => return Ok(Input::Back),
+            Input::Stop => return Ok(Input::Stop),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -85,7 +104,52 @@ pub struct Requests {
     items: BTreeMap<String, Request>,
 }
 
+pub(crate) struct RequestSnapshot {
+    pub requests: Vec<Request>,
+    states: BTreeMap<String, RequestState>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestState {
+    Ready,
+    Unavailable,
+    Resolved,
+}
+
+impl RequestSnapshot {
+    pub fn state(&self, id: &str) -> RequestState {
+        self.states
+            .get(id)
+            .copied()
+            .unwrap_or(RequestState::Resolved)
+    }
+}
+
 impl Requests {
+    pub fn snapshot(frame: &Value) -> crate::t3::Result<RequestSnapshot> {
+        let projection = &frame["projection"];
+        let runtime_requests = projection["runtimeRequests"]
+            .as_array()
+            .ok_or("T3 Code's snapshot omitted runtime request state.")?;
+        let mut states = BTreeMap::new();
+        for request in runtime_requests {
+            let id = request["id"]
+                .as_str()
+                .ok_or("T3 Code returned a request without an ID.")?;
+            let state = match request["status"].as_str() {
+                Some("pending") if request_accepts_response(request) => RequestState::Ready,
+                Some("pending") => RequestState::Unavailable,
+                Some(_) => RequestState::Resolved,
+                None => return Err("T3 Code returned a request without a status.".into()),
+            };
+            states.insert(id.to_owned(), state);
+        }
+        let requests = Self::default()
+            .update(frame)
+            .ok_or("T3 Code did not return a request snapshot.")?;
+        Ok(RequestSnapshot { requests, states })
+    }
+
     pub fn update(&mut self, frame: &Value) -> Option<Vec<Request>> {
         match frame["kind"].as_str() {
             Some("snapshot") => {
@@ -128,11 +192,7 @@ impl Requests {
 
     fn set_state(&mut self, state: &Value) {
         if let Some(id) = state["id"].as_str() {
-            let available = state["status"] == "pending"
-                && matches!(
-                    state["responseCapability"]["type"].as_str(),
-                    Some("live" | "message")
-                );
+            let available = state["status"] == "pending" && request_accepts_response(state);
             if available {
                 self.pending.insert(id.to_owned());
             } else {
@@ -153,6 +213,13 @@ impl Requests {
         }
         true
     }
+}
+
+fn request_accepts_response(state: &Value) -> bool {
+    matches!(
+        state["responseCapability"]["type"].as_str(),
+        Some("live" | "message")
+    )
 }
 
 impl Request {
@@ -340,6 +407,26 @@ impl Question {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_reports_runtime_state_even_when_request_details_are_missing() {
+        let frame = |states| {
+            json!({
+                "kind": "snapshot",
+                "projection": { "runtimeRequests": states, "turnItems": [] }
+            })
+        };
+        let snapshot = Requests::snapshot(&frame(json!([
+            {"id": "ready", "status": "pending", "responseCapability": {"type": "live"}},
+            {"id": "unavailable", "status": "pending", "responseCapability": {"type": "none"}}
+        ])))
+        .unwrap();
+        assert!(snapshot.requests.is_empty());
+        assert!(snapshot.state("ready") == RequestState::Ready);
+        assert!(snapshot.state("unavailable") == RequestState::Unavailable);
+        assert!(snapshot.state("absent") == RequestState::Resolved);
+        assert!(Requests::snapshot(&frame(Value::Null)).is_err());
+    }
 
     #[test]
     fn a_request_needs_both_details_and_a_pending_runtime_state() {

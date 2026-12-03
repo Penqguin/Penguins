@@ -285,7 +285,7 @@ pub struct HudState {
     pub activity: Option<String>,
     pub streaming_preview: Option<Line<'static>>,
     pub queued_prompts: Vec<String>,
-    pub pending_request_id: Option<String>,
+    pub auto_open_request: bool,
     pub pending_request_summary: Option<String>,
     pub project_open: bool,
 }
@@ -564,7 +564,6 @@ impl Ui {
         files: &mut FileIndex,
         skills: &mut SkillIndex,
         history: &mut PromptHistory,
-        deferred_request_id: Option<&str>,
     ) -> io::Result<Action> {
         let Some(inline) = &mut self.0 else {
             let state = hud();
@@ -607,8 +606,7 @@ impl Ui {
 
             if matches!(mode, Mode::Composer { .. })
                 && composer.is_empty()
-                && let Some(req_id) = &hud_state.pending_request_id
-                && deferred_request_id != Some(req_id.as_str())
+                && hud_state.auto_open_request
             {
                 let _ = inline.flush_output(1)?;
                 return Ok(Action::OpenRequest);
