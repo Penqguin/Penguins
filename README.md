@@ -10,6 +10,15 @@ The installer downloads the [latest release](https://github.com/Penqguin/Penguin
 curl -fsSL https://penguins.penqguin.com/ | sh
 ```
 
+Running the installer again updates the existing copy in the same directory. You can also update or uninstall explicitly:
+
+```sh
+curl -fsSL https://penguins.penqguin.com/update | sh
+curl -fsSL https://penguins.penqguin.com/uninstall | sh
+```
+
+If you used a custom install directory, pass the same `PENGUINS_INSTALL_DIR` to `sh`. Uninstall removes the Penguins binary. Your T3 Code projects and threads stay available.
+
 Start T3 Code and make sure `t3` is on your PATH. Run `penguins` from a registered workspace.
 
 ## Run the Rust build

@@ -1,1 +1,3 @@
 / /install.sh 302
+/update /update.sh 302
+/uninstall /uninstall.sh 302

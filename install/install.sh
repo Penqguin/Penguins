@@ -12,9 +12,27 @@ install_penguins() (
     dest=${PENGUINS_INSTALL_DIR:-"${HOME:?HOME is unset}/.local/bin"}
     case "$dest" in /*) ;; *) fail 'PENGUINS_INSTALL_DIR must be absolute.' ;; esac
 
+    binary=$dest/penguins
+    [ ! -d "$binary" ] && [ ! -L "$binary" ] || fail "Cannot replace $binary."
+    if [ -f "$binary" ]; then
+        action=Updated
+    elif [ "${1:-}" = --update ]; then
+        fail "No Penguins installation found at $binary. Set PENGUINS_INSTALL_DIR if you installed elsewhere."
+    elif [ -z "${PENGUINS_INSTALL_DIR:-}" ] && existing=$(command -v penguins); then
+        fail "Penguins already exists at $existing. Use its original install method or set PENGUINS_INSTALL_DIR to its directory and run /update.sh."
+    else
+        action=Installed
+    fi
+
     releases=https://github.com/Penqguin/Penguins/releases
     latest=$(fetch -o /dev/null -w '%{url_effective}' "$releases/latest?installer=$(date +%s)")
     case "$latest" in "$releases"/tag/*) tag=${latest##*/} ;; *) fail 'Could not find the latest release.' ;; esac
+
+    if [ "$action" = Updated ] && [ -x "$binary" ] &&
+        [ "$("$binary" --version 2>/dev/null)" = "penguins ${tag#v}" ]; then
+        printf 'Penguins %s is already up to date at %s\n' "$tag" "$binary"
+        exit 0
+    fi
 
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/penguins.XXXXXXXX")
     staged=
@@ -29,10 +47,10 @@ install_penguins() (
     tar -xOf "$archive" penguins > penguins
 
     mkdir -p "$dest"
-    [ ! -d "$dest/penguins" ] || fail "Cannot replace directory $dest/penguins."
+    [ ! -d "$binary" ] && [ ! -L "$binary" ] || fail "Cannot replace $binary."
     staged=$(mktemp "$dest/.penguins.XXXXXXXX")
     install -m 755 penguins "$staged"
-    mv -f "$staged" "$dest/penguins"
-    printf 'Installed Penguins %s to %s/penguins\n' "$tag" "$dest"
+    mv -f "$staged" "$binary"
+    printf '%s Penguins %s at %s\n' "$action" "$tag" "$binary"
 )
-install_penguins
+install_penguins "$@"
