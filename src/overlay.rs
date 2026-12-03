@@ -1,5 +1,6 @@
 use crate::history::{relative_path, shorten_path};
 use crate::live::{ActivityItem, ActivityKind};
+use crate::models::ModelChoice;
 use crate::requests::{Decision, Question, Request, Response, default_decisions};
 use crate::skills::Skill;
 use crate::t3::{Project, Thread};
@@ -42,6 +43,7 @@ pub enum OverlayResult {
     Thread(String),
     Project(ProjectChoice),
     Skill(String),
+    Model(String),
     Cancelled,
 }
 
@@ -50,7 +52,8 @@ pub enum Overlay {
     Question(Box<QuestionOverlay>),
     ThreadPicker(ThreadPickerOverlay),
     ProjectPicker(ProjectPickerOverlay),
-    SkillPicker(SkillPickerOverlay),
+    SkillPicker(CatalogPickerOverlay),
+    ModelPicker(CatalogPickerOverlay),
 }
 
 impl Overlay {
@@ -80,7 +83,7 @@ impl Overlay {
             Self::Question(o) => o.desired_height(width, max_height),
             Self::ThreadPicker(o) => o.desired_height(max_height),
             Self::ProjectPicker(o) => o.desired_height(max_height),
-            Self::SkillPicker(o) => o.desired_height(max_height),
+            Self::SkillPicker(o) | Self::ModelPicker(o) => o.desired_height(max_height),
         }
     }
 
@@ -111,6 +114,11 @@ impl Overlay {
                 OverlayOutcome::Submit(name) => OverlayOutcome::Submit(OverlayResult::Skill(name)),
                 OverlayOutcome::Cancel => OverlayOutcome::Cancel,
             },
+            Self::ModelPicker(o) => match o.handle_key(key) {
+                OverlayOutcome::Continue => OverlayOutcome::Continue,
+                OverlayOutcome::Submit(name) => OverlayOutcome::Submit(OverlayResult::Model(name)),
+                OverlayOutcome::Cancel => OverlayOutcome::Cancel,
+            },
         }
     }
 
@@ -120,7 +128,7 @@ impl Overlay {
             Self::Question(o) => o.render(area, frame, theme),
             Self::ThreadPicker(o) => o.render(area, frame, theme),
             Self::ProjectPicker(o) => o.render(area, frame, theme),
-            Self::SkillPicker(o) => o.render(area, frame, theme),
+            Self::SkillPicker(o) | Self::ModelPicker(o) => o.render(area, frame, theme),
         }
     }
 }
@@ -1071,28 +1079,80 @@ impl ProjectPickerOverlay {
     }
 }
 
-pub struct SkillPickerOverlay {
-    skills: Vec<Skill>,
+struct CatalogChoice {
+    key: String,
+    name: String,
+    label: String,
+    description: String,
+    detail: String,
+}
+
+pub struct CatalogPickerOverlay {
+    choices: Vec<CatalogChoice>,
+    title: &'static str,
+    action: &'static str,
     query: String,
     selected: usize,
 }
 
-impl SkillPickerOverlay {
-    pub fn new(skills: Vec<Skill>) -> Self {
+impl CatalogPickerOverlay {
+    pub fn skills(skills: Vec<Skill>) -> Self {
+        let choices = skills
+            .into_iter()
+            .map(|skill| {
+                let tag = if skill.scope == "repo" { " [repo]" } else { "" };
+                CatalogChoice {
+                    label: format!("${}{tag}", skill.name),
+                    key: skill.name.clone(),
+                    name: skill.name,
+                    description: skill.description,
+                    detail: skill.scope,
+                }
+            })
+            .collect();
+        Self::new(choices, "Skills", "insert $skill", None)
+    }
+
+    pub fn models(models: &[ModelChoice], current: Option<&str>) -> Self {
+        let choices = models
+            .iter()
+            .map(|model| CatalogChoice {
+                key: model.qualified_name(),
+                name: model.slug.clone(),
+                label: model.name.clone(),
+                description: format!("{} · {}", model.provider_name, model.slug),
+                detail: model.instance_id.clone(),
+            })
+            .collect();
+        Self::new(choices, "Models", "select model", current)
+    }
+
+    fn new(
+        choices: Vec<CatalogChoice>,
+        title: &'static str,
+        action: &'static str,
+        current: Option<&str>,
+    ) -> Self {
+        let selected = choices
+            .iter()
+            .position(|entry| Some(entry.key.as_str()) == current)
+            .unwrap_or(0);
         Self {
-            skills,
+            choices,
+            title,
+            action,
             query: String::new(),
-            selected: 0,
+            selected,
         }
     }
 
-    pub fn filtered(&self) -> Vec<&Skill> {
+    fn filtered(&self) -> Vec<&CatalogChoice> {
         let needle = self.query.trim().to_ascii_lowercase();
         if needle.is_empty() {
-            return self.skills.iter().collect();
+            return self.choices.iter().collect();
         }
-        let mut ranked: Vec<(u8, &Skill)> = self
-            .skills
+        let mut ranked: Vec<(u8, &CatalogChoice)> = self
+            .choices
             .iter()
             .filter_map(|s| {
                 let name = s.name.to_ascii_lowercase();
@@ -1103,7 +1163,8 @@ impl SkillPickerOverlay {
                 } else if name.contains(&needle) {
                     Some((2, s))
                 } else if s.description.to_ascii_lowercase().contains(&needle)
-                    || s.scope.to_ascii_lowercase().contains(&needle)
+                    || s.detail.to_ascii_lowercase().contains(&needle)
+                    || s.label.to_ascii_lowercase().contains(&needle)
                 {
                     Some((3, s))
                 } else {
@@ -1116,7 +1177,7 @@ impl SkillPickerOverlay {
     }
 
     pub fn desired_height(&self, max_height: u16) -> u16 {
-        let visible = self.skills.len().clamp(1, 8);
+        let visible = self.choices.len().clamp(1, 8);
         ((4 + visible) as u16).clamp(6, max_height.max(6))
     }
 
@@ -1158,7 +1219,7 @@ impl SkillPickerOverlay {
             }
             KeyCode::Enter => {
                 if let Some(skill) = matches.get(self.selected) {
-                    OverlayOutcome::Submit(skill.name.clone())
+                    OverlayOutcome::Submit(skill.key.clone())
                 } else {
                     OverlayOutcome::Cancel
                 }
@@ -1176,7 +1237,12 @@ impl SkillPickerOverlay {
             .padding(Padding::horizontal(1))
             .border_style(theme.accent())
             .title(Span::styled(
-                format!(" Skills ({}/{}) ", matches.len(), self.skills.len()),
+                format!(
+                    " {} ({}/{}) ",
+                    self.title,
+                    matches.len(),
+                    self.choices.len()
+                ),
                 theme.accent_bold(),
             ));
         let inner = block.inner(area);
@@ -1195,7 +1261,7 @@ impl SkillPickerOverlay {
         let filter_line = if self.query.is_empty() {
             Line::from(vec![
                 Span::styled("› ", theme.accent_bold()),
-                Span::styled("Type to filter skills…", theme.dim()),
+                Span::styled("Type to filter…", theme.dim()),
             ])
         } else {
             Line::from(vec![
@@ -1207,7 +1273,7 @@ impl SkillPickerOverlay {
 
         if matches.is_empty() {
             frame.render_widget(
-                Paragraph::new(Span::styled("  No matching skills found.", theme.dim())),
+                Paragraph::new(Span::styled("  No matches.", theme.dim())),
                 list_area,
             );
         } else {
@@ -1222,8 +1288,7 @@ impl SkillPickerOverlay {
                 .map(|(idx, skill)| {
                     let is_sel = idx == self.selected;
                     let marker = if is_sel { "› " } else { "  " };
-                    let tag = if skill.scope == "repo" { " [repo]" } else { "" };
-                    let name_col = format!("${}{tag}", skill.name);
+                    let name_col = &skill.label;
                     if is_sel {
                         let text = if skill.description.is_empty() {
                             format!("{marker}{name_col}")
@@ -1251,7 +1316,10 @@ impl SkillPickerOverlay {
 
         frame.render_widget(
             Paragraph::new(truncate_to_width(
-                "↑↓ select · type filter · Enter insert $skill · Esc cancel",
+                &format!(
+                    "↑↓ select · type filter · Enter {} · Esc cancel",
+                    self.action
+                ),
                 hint_area.width as usize,
             ))
             .style(theme.dim()),
@@ -1632,7 +1700,7 @@ mod tests {
             OverlayOutcome::Submit(ProjectChoice::Open("/dev/Penguins".into()))
         );
 
-        let mut sp = SkillPickerOverlay::new(vec![
+        let mut sp = CatalogPickerOverlay::skills(vec![
             Skill {
                 name: "plan".into(),
                 description: "Planning workflow".into(),

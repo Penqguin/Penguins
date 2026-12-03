@@ -1,3 +1,4 @@
+use crate::models::ModelChoice;
 use serde::Deserialize;
 use std::io::{self, Write};
 use std::process::{Command, Output, Stdio};
@@ -92,7 +93,11 @@ pub fn show(thread_id: &str) -> Result<Transcript> {
 }
 
 pub fn active_run(thread_id: &str) -> Result<Option<String>> {
-    Ok(show_with_history(thread_id, "0")?.thread.active_run_id)
+    Ok(thread_details(thread_id)?.active_run_id)
+}
+
+pub fn thread_details(thread_id: &str) -> Result<Thread> {
+    Ok(show_with_history(thread_id, "0")?.thread)
 }
 
 fn show_with_history(thread_id: &str, messages: &str) -> Result<Transcript> {
@@ -120,23 +125,49 @@ pub fn add_project(path: &str) -> Result<()> {
     }
 }
 
-pub fn message(project: &str, thread_id: Option<&str>, message: &str) -> Result<Turn> {
-    validate_project(project)?;
-    let (action, destination) = thread_id.map_or(("start", project), |id| ("send", id));
-    let output = run(
-        &["thread", action, "--wait", "--json", "--", destination, "-"],
-        Some(message),
-    )?;
-    decode_turn(output)
+pub fn message(
+    project: &str,
+    thread_id: Option<&str>,
+    message: &str,
+    model: Option<&ModelChoice>,
+) -> Result<Turn> {
+    decode_turn(send(project, thread_id, message, model, true)?)
 }
 
-pub fn submit(project: &str, thread_id: Option<&str>, message: &str) -> Result<Submission> {
+pub fn submit(
+    project: &str,
+    thread_id: Option<&str>,
+    message: &str,
+    model: Option<&ModelChoice>,
+) -> Result<Submission> {
+    decode_success(send(project, thread_id, message, model, false)?)
+}
+
+fn send(
+    project: &str,
+    thread_id: Option<&str>,
+    message: &str,
+    model: Option<&ModelChoice>,
+    wait: bool,
+) -> Result<Output> {
     validate_project(project)?;
     let (action, destination) = thread_id.map_or(("start", project), |id| ("send", id));
-    decode_success(run(
-        &["thread", action, "--json", "--", destination, "-"],
-        Some(message),
-    )?)
+    let mut args = vec!["thread", action, "--json"];
+    if wait {
+        args.push("--wait");
+    }
+    if thread_id.is_none()
+        && let Some(model) = model
+    {
+        args.extend([
+            "--provider",
+            model.instance_id.as_str(),
+            "--model",
+            model.slug.as_str(),
+        ]);
+    }
+    args.extend(["--", destination, "-"]);
+    run(&args, Some(message))
 }
 
 impl ReadSession {

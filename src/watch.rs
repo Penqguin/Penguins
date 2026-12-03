@@ -1,6 +1,7 @@
 use crate::history;
 use crate::live::{ActivityItem, ActivityKind, LiveConnection, LiveEvent};
 use crate::markdown::MarkdownStream;
+use crate::models::ContextUsage;
 use crate::one_line;
 use crate::requests::Request;
 use crate::t3::Result;
@@ -17,6 +18,8 @@ pub type HistorySink = Arc<dyn Fn(Vec<Line<'static>>) -> io::Result<()> + Send +
 #[derive(Clone, Default)]
 pub struct WatchHud {
     pub status: String,
+    pub context_usage: Option<Option<ContextUsage>>,
+    pub model: Option<String>,
     pub active: bool,
     pub elapsed: Option<Duration>,
     pub activity: Option<String>,
@@ -41,6 +44,8 @@ struct Job {
 struct Progress {
     status: String,
     outstanding: usize,
+    context_usage: Option<Option<ContextUsage>>,
+    model: Option<String>,
     started_at: Option<Instant>,
     current_activity: Option<String>,
     streaming_preview: Option<Line<'static>>,
@@ -118,6 +123,8 @@ impl Watch {
         let active = progress.outstanding > 0;
         WatchHud {
             status: progress.status.clone(),
+            context_usage: progress.context_usage,
+            model: progress.model.clone(),
             active,
             elapsed: if active {
                 progress.started_at.map(|t| t.elapsed())
@@ -128,6 +135,14 @@ impl Watch {
             streaming_preview: progress.streaming_preview.clone(),
             queued_prompts: progress.queued_prompts.iter().cloned().collect(),
             pending_request: progress.requests.first().cloned(),
+        }
+    }
+
+    pub fn set_model(&self, model: &str, clear_usage: bool) {
+        let mut progress = self.progress.lock().unwrap();
+        progress.model = Some(model.to_owned());
+        if clear_usage {
+            progress.context_usage = Some(None);
         }
     }
 
@@ -270,6 +285,14 @@ fn follow_jobs(
                     {
                         emit(cell)?;
                     }
+                    Ok(())
+                }
+                LiveEvent::SelectedModel(model) => {
+                    progress.lock().unwrap().model = Some(model);
+                    Ok(())
+                }
+                LiveEvent::ContextUsage(usage) => {
+                    progress.lock().unwrap().context_usage = Some(usage);
                     Ok(())
                 }
                 LiveEvent::Failure(message) => emit(history::error_line(&message, theme)),

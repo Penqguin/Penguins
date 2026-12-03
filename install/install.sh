@@ -1,60 +1,38 @@
 #!/bin/sh
-# Install Penguins v0.1.0 on macOS.
-
 install_penguins() (
     set -eu
+    fail() { printf '%s\n' "$*" >&2; exit 1; }
+    fetch() { curl -fsSL --proto '=https' --proto-redir '=https' "$@"; }
 
-    if [ "$(uname -s)" != Darwin ]; then
-        printf '%s\n' 'Penguins v0.1.0 is available for macOS.' >&2
-        exit 1
-    fi
-    case "$(uname -m)" in
-        arm64) target=aarch64-apple-darwin ;;
-        x86_64) target=x86_64-apple-darwin ;;
-        *) printf '%s\n' 'Unsupported macOS architecture.' >&2; exit 1 ;;
+    case "$(uname -s):$(uname -m)" in
+        Darwin:arm64) target=aarch64-apple-darwin ;;
+        Darwin:x86_64) target=x86_64-apple-darwin ;;
+        *) fail 'Penguins requires macOS on Apple silicon or Intel.' ;;
     esac
+    dest=${PENGUINS_INSTALL_DIR:-"${HOME:?HOME is unset}/.local/bin"}
+    case "$dest" in /*) ;; *) fail 'PENGUINS_INSTALL_DIR must be absolute.' ;; esac
 
-    destination=${PENGUINS_INSTALL_DIR:-"${HOME:?HOME is unset}/.local/bin"}
-    case "$destination" in
-        /*) ;;
-        *) printf '%s\n' 'PENGUINS_INSTALL_DIR must be an absolute path.' >&2; exit 1 ;;
-    esac
+    releases=https://github.com/Penqguin/Penguins/releases
+    latest=$(fetch -o /dev/null -w '%{url_effective}' "$releases/latest")
+    case "$latest" in "$releases"/tag/*) tag=${latest##*/} ;; *) fail 'Could not find the latest release.' ;; esac
 
-    archive=penguins-$target.tar.gz
-    base=https://github.com/Penqguin/Penguins/releases/download/v0.1.0
-    temp=$(mktemp -d "${TMPDIR:-/tmp}/penguins-install.XXXXXXXX")
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/penguins.XXXXXXXX")
     staged=
-    trap 'rm -rf -- "$temp"; if [ -n "$staged" ]; then rm -f -- "$staged"; fi' EXIT
+    trap 'rm -rf -- "$tmp"; [ -z "$staged" ] || rm -f -- "$staged"' EXIT
     trap 'exit 1' HUP INT TERM
-
+    cd "$tmp"
+    archive=penguins-$target.tar.gz
     for file in "$archive" "$archive.sha256"; do
-        curl --fail --silent --show-error --location --proto '=https' \
-            --proto-redir '=https' -o "$temp/$file" "$base/$file"
+        fetch -o "$file" "$releases/download/$tag/$file"
     done
-    (
-        cd "$temp"
-        shasum -a 256 --check "$archive.sha256"
-        tar -xOf "$archive" penguins > penguins
-    )
+    shasum -a 256 -c "$archive.sha256"
+    tar -xOf "$archive" penguins > penguins
 
-    mkdir -p "$destination"
-    if [ -d "$destination/penguins" ]; then
-        printf '%s\n' "Cannot replace a directory at $destination/penguins." >&2
-        exit 1
-    fi
-    staged=$(mktemp "$destination/.penguins.XXXXXXXX")
-    install -m 755 "$temp/penguins" "$staged"
-    mv -f "$staged" "$destination/penguins"
-    staged=
-
-    printf 'Installed %s\n' "$destination/penguins"
-    case ":${PATH:-}:" in
-        *:"$destination":*) ;;
-        *) printf 'Add %s to PATH to run penguins by name.\n' "$destination" ;;
-    esac
-    if ! command -v t3 >/dev/null 2>&1; then
-        printf '%s\n' 'Penguins requires T3 Code v0.1.13 and the t3 CLI on PATH.'
-    fi
+    mkdir -p "$dest"
+    [ ! -d "$dest/penguins" ] || fail "Cannot replace directory $dest/penguins."
+    staged=$(mktemp "$dest/.penguins.XXXXXXXX")
+    install -m 755 penguins "$staged"
+    mv -f "$staged" "$dest/penguins"
+    printf 'Installed Penguins %s to %s/penguins\n' "$tag" "$dest"
 )
-
 install_penguins

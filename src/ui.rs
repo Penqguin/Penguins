@@ -1,6 +1,7 @@
 use crate::commands::{self, Definition};
 use crate::files::FileIndex;
 use crate::history::relative_path;
+use crate::models::ContextUsage;
 use crate::one_line;
 use crate::overlay::{Overlay, OverlayOutcome, OverlayResult};
 use crate::skills::{Skill, SkillIndex};
@@ -276,6 +277,7 @@ pub struct HudState {
     pub project_root: String,
     pub branch: Option<String>,
     pub model: Option<String>,
+    pub context_usage: Option<ContextUsage>,
     pub thread_title: Option<String>,
     pub status: String,
     pub running: bool,
@@ -597,6 +599,8 @@ impl Ui {
         let mut ctrl_c_armed: Option<Instant> = None;
         let mut transient_notice: Option<(String, Instant)> = None;
         let mut last_tick = Instant::now();
+        let mut last_usage = None;
+        let mut last_model = None;
 
         loop {
             let hud_state = hud();
@@ -632,7 +636,12 @@ impl Ui {
             let output_changed = inline.flush_output(desired_h)?;
 
             let tick_due = hud_state.running && last_tick.elapsed() >= Duration::from_millis(75);
-            if dirty || output_changed || tick_due {
+            if dirty
+                || output_changed
+                || tick_due
+                || last_usage != hud_state.context_usage
+                || last_model != hud_state.model
+            {
                 inline.draw_composer(
                     composer,
                     mode,
@@ -641,6 +650,8 @@ impl Ui {
                     transient_notice.as_ref().map(|(s, _)| s.as_str()),
                 )?;
                 dirty = false;
+                last_usage = hud_state.context_usage;
+                last_model = hud_state.model.clone();
                 if tick_due {
                     last_tick = Instant::now();
                 }
@@ -1412,18 +1423,33 @@ fn render_footer(
         }
     };
 
-    let mut right_parts = Vec::new();
-    if let Some(model) = &hud.model {
-        right_parts.push(model.clone());
-    }
-    if !hud.project_name.is_empty() {
-        let proj = match &hud.branch {
-            Some(b) if !b.is_empty() => format!("{} ({b})", one_line(&hud.project_name)),
-            _ => one_line(&hud.project_name),
-        };
-        right_parts.push(proj);
-    }
-    let right_text = right_parts.join(" · ");
+    let model = hud
+        .model
+        .as_deref()
+        .map(one_line)
+        .or_else(|| hud.project_open.then(|| "T3 default".to_owned()));
+    let model_info = model.map(|name| {
+        let usage = hud
+            .context_usage
+            .map(ContextUsage::label)
+            .unwrap_or_else(|| "Context —".to_owned());
+        format!("{name} · {usage}")
+    });
+    let project = match &hud.branch {
+        Some(branch) if !branch.is_empty() => {
+            format!("{} ({})", one_line(&hud.project_name), one_line(branch))
+        }
+        _ => one_line(&hud.project_name),
+    };
+    let right_text = match &model_info {
+        Some(info)
+            if !project.is_empty() && display_width(info) + display_width(&project) + 21 <= w =>
+        {
+            format!("{info} · {project}")
+        }
+        Some(info) => info.clone(),
+        None => project,
+    };
     let right_w = display_width(&right_text);
     let left_style = if transient_notice.is_some() {
         theme.accent()
@@ -1442,9 +1468,12 @@ fn render_footer(
         ]);
         Paragraph::new(line).render(area, buf);
     } else {
-        Paragraph::new(truncate_to_width(left_text, w))
-            .style(left_style)
-            .render(area, buf);
+        Paragraph::new(truncate_to_width(
+            model_info.as_deref().unwrap_or(left_text),
+            w,
+        ))
+        .style(left_style)
+        .render(area, buf);
     }
 }
 

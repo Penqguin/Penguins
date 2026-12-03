@@ -8,6 +8,7 @@ pub enum Command {
     AddProject,
     Status,
     Skills,
+    Model,
     Activity,
     Refresh,
     Requests,
@@ -73,6 +74,13 @@ const DEFINITIONS: &[Definition] = &[
         aliases: &[],
         argument: ArgSpec::None,
         help: "Show active project, model, thread, and turn state",
+    },
+    Definition {
+        command: Command::Model,
+        name: "/model",
+        aliases: &[],
+        argument: ArgSpec::Optional("[provider/model]"),
+        help: "Browse or select a model",
     },
     Definition {
         command: Command::Skills,

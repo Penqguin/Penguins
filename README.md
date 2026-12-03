@@ -4,11 +4,10 @@ Penguins brings T3 Code chat to the terminal with a Codex-style TUI. The first v
 
 ## Install on macOS
 
-Download the [v0.1.0 installer](https://github.com/Penqguin/Penguins/releases/download/v0.1.0/install.sh) for Apple silicon or Intel. It checks the release archive's SHA-256 checksum and installs to `~/.local/bin`. Set `PENGUINS_INSTALL_DIR` to use a different absolute directory.
+The installer downloads the [latest release](https://github.com/Penqguin/Penguins/releases/latest) for Apple silicon or Intel, verifies its SHA-256 checksum, and installs to `~/.local/bin`. Set `PENGUINS_INSTALL_DIR` to use a different absolute directory.
 
 ```sh
-curl -fsSLO https://github.com/Penqguin/Penguins/releases/download/v0.1.0/install.sh
-sh install.sh
+curl -fsSL https://penguins.penqguin.com/ | sh
 ```
 
 Start T3 Code and make sure `t3` is on your PATH. Run `penguins` from a registered workspace.
@@ -22,6 +21,7 @@ The TUI resumes threads, renders Markdown replies and tool activity directly int
 - **Send & compose**: `Enter` sends a message (or queues a follow-up while a turn is running). `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` inserts a newline. `↑` / `↓` cycles through prompt history while preserving any unsent draft. `//` sends a literal leading slash.
 - **Popups & mentions**: Type `/` for command suggestions (`Enter` runs zero-argument commands immediately, `Tab` completes). Type `$` to search skills from T3 Code and local skill directories (`~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, and repo `.agents`/`.codex`/`.claude` folders) and insert `$skill`. Type `@` to fuzzy-search workspace files and insert `@path`. Press `Ctrl+P` to open command mode while keeping your draft.
 - **Overlays & navigation**: `Ctrl+T` (or `/threads` / `/resume`) opens a searchable thread switcher. `/skills` opens a searchable skill browser to insert `$skill`. `/project` opens the project picker (and opens automatically from an unfamiliar directory, with an action to register the current folder). `Ctrl+O` (or `/activity`) opens a full-screen scrollable tool & command activity inspector.
+- **Models**: `/model` opens the model picker. Use `/model provider/model` to select directly. With no active thread, the choice applies to the next thread you start. The footer shows the selected model and the conversation's context usage when T3 Code reports it.
 - **Turn & session control**: Press `Esc` (or `/stop`) while a turn is running to interrupt it. `Ctrl+L` (or `/clear`) clears the display and redraws the header card. `Ctrl+C` clears non-empty input or quits on double press; `Ctrl+D` exits on an empty composer. Type `/help` for the full command list or `/status` for session details.
 
 Penguins streams replies and turn activity from T3 Code v0.1.13 over a local WebSocket. When a reply pauses for an approval or question, Penguins opens an inline decision/question card automatically when the composer is empty—or shows a banner above your draft so pressing `Enter` or `/requests` opens it without losing your text. Drafts stay with their threads when you switch and last until you exit Penguins. If Penguins can't open a live connection before sending, it uses the host CLI to display the completed reply.

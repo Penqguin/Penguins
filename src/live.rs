@@ -1,3 +1,4 @@
+use crate::models::{self, ContextTracker, ContextUsage, ModelChoice};
 use crate::requests::{Request, Requests, Response};
 use crate::skills::{Skill, merge_skills};
 use crate::t3::{Project, ReadSession, Result};
@@ -76,6 +77,8 @@ pub enum LiveEvent {
         is_active_run: bool,
     },
     Failure(String),
+    ContextUsage(Option<ContextUsage>),
+    SelectedModel(String),
 }
 
 impl LiveConnection {
@@ -111,6 +114,23 @@ impl LiveConnection {
             "runId": run_id,
             "holdQueue": true,
         }))
+    }
+
+    pub fn set_model(thread_id: &str, model: &ModelChoice) -> Result<()> {
+        Self::dispatch(json!({
+            "type": "thread.model-selection.set",
+            "threadId": thread_id,
+            "modelSelection": { "instanceId": model.instance_id, "model": model.slug },
+        }))
+    }
+
+    pub fn models() -> Result<Vec<ModelChoice>> {
+        Ok(models::catalog(&Self::server_config()?))
+    }
+
+    pub fn thread_usage(thread_id: &str) -> Result<Option<ContextUsage>> {
+        let snapshot = Self::thread_snapshot(thread_id)?;
+        Ok(ContextTracker::default().observe(&snapshot).flatten())
     }
 
     fn dispatch(mut command: Value) -> Result<()> {
@@ -272,6 +292,14 @@ impl LiveConnection {
         project_root: &str,
         provider_instance_id: Option<&str>,
     ) -> Result<Vec<Skill>> {
+        Ok(extract_server_skills(
+            &Self::server_config()?,
+            project_root,
+            provider_instance_id,
+        ))
+    }
+
+    fn server_config() -> Result<Value> {
         let mut connection = Self::open()?;
         let socket = connection.first_socket.as_mut().unwrap();
         send(
@@ -299,16 +327,12 @@ impl LiveConnection {
                     continue;
                 }
                 if frame["exit"]["_tag"] == "Success" {
-                    return Ok(extract_server_skills(
-                        &frame["exit"]["value"],
-                        project_root,
-                        provider_instance_id,
-                    ));
+                    return Ok(frame["exit"]["value"].clone());
                 }
                 return Err("T3 Code rejected server.getConfig.".into());
             }
         }
-        Err("Timed out reading skills from T3 Code.".into())
+        Err("Timed out reading T3 Code server configuration.".into())
     }
 }
 
@@ -434,7 +458,9 @@ impl LiveConnection {
                             writeln!(output, "\nerror\n{}", terminal_text(&message))?;
                             output.flush()?;
                         }
-                        LiveEvent::Activity { .. } => {}
+                        LiveEvent::Activity { .. }
+                        | LiveEvent::ContextUsage(_)
+                        | LiveEvent::SelectedModel(_) => {}
                     }
                     Ok(())
                 },
@@ -781,6 +807,7 @@ struct Reply<'a, W> {
     printed: HashMap<String, String>,
     open_message: Option<String>,
     failure: Option<String>,
+    context: ContextTracker,
 }
 
 impl<'a, W: FnMut(LiveEvent) -> io::Result<()>> Reply<'a, W> {
@@ -791,13 +818,18 @@ impl<'a, W: FnMut(LiveEvent) -> io::Result<()>> Reply<'a, W> {
             printed: HashMap::new(),
             open_message: None,
             failure: None,
+            context: ContextTracker::default(),
         }
     }
 
     fn update(&mut self, item: &Value) -> Result<Option<String>> {
+        if let Some(usage) = self.context.observe(item) {
+            (self.output)(LiveEvent::ContextUsage(usage))?;
+        }
         let run = match item["kind"].as_str() {
             Some("snapshot") => {
                 let projection = &item["projection"];
+                self.record_selection(&projection["thread"])?;
                 if let Some(messages) = projection["messages"].as_array() {
                     for message in messages {
                         self.message(message)?;
@@ -816,6 +848,10 @@ impl<'a, W: FnMut(LiveEvent) -> io::Result<()>> Reply<'a, W> {
                 let event = &item["event"];
                 let payload = &event["payload"];
                 match event["type"].as_str() {
+                    Some("thread.model-selection-updated" | "thread.provider-switched") => {
+                        self.record_selection(payload)?;
+                        None
+                    }
                     Some("message.updated") => {
                         self.message(payload)?;
                         None
@@ -835,6 +871,13 @@ impl<'a, W: FnMut(LiveEvent) -> io::Result<()>> Reply<'a, W> {
         Ok(run
             .and_then(|run| run["status"].as_str())
             .map(str::to_owned))
+    }
+
+    fn record_selection(&mut self, thread: &Value) -> io::Result<()> {
+        if let Some(model) = thread["modelSelection"]["model"].as_str() {
+            (self.output)(LiveEvent::SelectedModel(crate::one_line(model)))?;
+        }
+        Ok(())
     }
 
     fn record_turn_item(&mut self, item: &Value) -> io::Result<()> {

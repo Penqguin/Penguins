@@ -3,6 +3,7 @@ mod files;
 mod history;
 mod live;
 mod markdown;
+mod models;
 mod overlay;
 mod requests;
 mod skills;
@@ -15,9 +16,10 @@ use commands::{Command, Intent};
 use files::FileIndex;
 use history::{SessionHeaderMeta, StatusCardMeta};
 use live::LiveConnection;
+use models::{ContextUsage, ModelChoice};
 use overlay::{
-    ActivityInspector, Overlay, OverlayResult, ProjectChoice, ProjectPickerOverlay,
-    SkillPickerOverlay, ThreadPickerOverlay,
+    ActivityInspector, CatalogPickerOverlay, Overlay, OverlayResult, ProjectChoice,
+    ProjectPickerOverlay, ThreadPickerOverlay,
 };
 use skills::SkillIndex;
 use std::collections::HashMap;
@@ -39,6 +41,8 @@ struct Session {
     output: Output,
     sink: Option<HistorySink>,
     watch: Option<Watch>,
+    next_model: Option<ModelChoice>,
+    context_usage: Option<ContextUsage>,
     theme: Theme,
     header_width: usize,
 }
@@ -53,6 +57,8 @@ impl Session {
             output,
             sink,
             watch: None,
+            next_model: None,
+            context_usage: None,
             theme,
             header_width,
         }
@@ -105,6 +111,8 @@ impl Session {
             .map(|thread| t3::show(&thread.thread_id))
             .transpose()?;
         self.project = project;
+        self.next_model = None;
+        self.context_usage = None;
         self.threads = threads;
         self.active = transcript.as_ref().map(|t| t.thread.clone());
         self.watch = None;
@@ -166,6 +174,16 @@ impl Session {
             }
             self.report_resume_error(&*error);
         }
+        if let (Some(watch), Some(model)) = (&self.watch, thread.model.as_deref()) {
+            watch.set_model(model, false);
+        }
+        self.context_usage = if self.watch.is_none() && self.sink.is_some() {
+            LiveConnection::thread_usage(&thread.thread_id)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         if thread.status == "waiting" && self.watch.is_none() {
             self.output.lines(history::info_line(
                 "T3 Code is waiting. Use /requests to check for an approval or question.",
@@ -204,7 +222,10 @@ impl Session {
             project_name: self.project_name(),
             project_root: self.project.clone(),
             branch: active.and_then(|t| t.branch.clone()),
-            model: active.and_then(|t| t.model.clone()),
+            model: watch_hud
+                .model
+                .or_else(|| self.selected_model().map(str::to_owned)),
+            context_usage: watch_hud.context_usage.unwrap_or(self.context_usage),
             thread_title: active.map(|t| t.title.clone()),
             status,
             running,
@@ -278,6 +299,8 @@ impl Session {
             Command::New => {
                 self.watch = None;
                 self.active = None;
+                self.next_model = None;
+                self.context_usage = None;
                 self.output.lines(history::info_line(
                     "Started a fresh thread. Send a message to begin.",
                     self.theme,
@@ -357,6 +380,7 @@ impl Session {
                 self.output
                     .lines(history::status_card(&meta, ui.terminal_width(), self.theme));
             }
+            Command::Model => self.select_model(argument, ui, project_open)?,
             Command::Skills => unreachable!("skills are handled by the input loop"),
             Command::Activity => {
                 if ui.is_interactive() {
@@ -385,6 +409,91 @@ impl Session {
             Command::Requests => unreachable!("requests are handled by the input loop"),
         }
         Ok(true)
+    }
+
+    fn selected_model(&self) -> Option<&str> {
+        match &self.active {
+            Some(thread) => thread.model.as_deref(),
+            None => self.next_model.as_ref().map(|model| model.slug.as_str()),
+        }
+    }
+
+    fn select_model(&mut self, argument: &str, ui: &mut Ui, project_open: bool) -> t3::Result<()> {
+        let models = LiveConnection::models()?;
+        if models.is_empty() {
+            self.output.lines(history::info_line(
+                "T3 Code has no available models.",
+                self.theme,
+            ));
+            return Ok(());
+        }
+
+        let selected = if argument.is_empty() && ui.is_interactive() {
+            let current = match &self.active {
+                Some(thread) => thread
+                    .provider_instance_id
+                    .as_ref()
+                    .zip(thread.model.as_ref())
+                    .map(|(provider, model)| format!("{provider}/{model}")),
+                None => self.next_model.as_ref().map(ModelChoice::qualified_name),
+            };
+            let mut overlay =
+                Overlay::ModelPicker(CatalogPickerOverlay::models(&models, current.as_deref()));
+            let OverlayResult::Model(key) =
+                ui.run_overlay(&mut overlay, || self.hud_state(project_open))?
+            else {
+                return Ok(());
+            };
+            models
+                .into_iter()
+                .find(|model| model.qualified_name() == key)
+                .ok_or("The selected model is unavailable.")?
+        } else if argument.is_empty() {
+            for model in models {
+                self.output
+                    .line(format_args!("{} · {}", model.qualified_name(), model.name));
+            }
+            return Ok(());
+        } else if let Some(model) = models
+            .iter()
+            .find(|model| model.qualified_name() == argument)
+        {
+            model.clone()
+        } else {
+            let mut matches = models.into_iter().filter(|model| model.slug == argument);
+            let model = matches
+                .next()
+                .ok_or("Unknown model. Use /model to see available models.")?;
+            if matches.next().is_some() {
+                return Err(
+                    "More than one provider offers that model. Use /model provider/model.".into(),
+                );
+            }
+            model
+        };
+
+        let name = format!("{} · {}", selected.provider_name, selected.name);
+        let notice = if let Some(thread) = &mut self.active {
+            let provider_changed =
+                thread.provider_instance_id.as_deref() != Some(&selected.instance_id);
+            if provider_changed || thread.model.as_deref() != Some(&selected.slug) {
+                LiveConnection::set_model(&thread.thread_id, &selected)?;
+                thread.provider_instance_id = Some(selected.instance_id);
+                if let Some(watch) = &self.watch {
+                    watch.set_model(&selected.slug, provider_changed);
+                }
+                thread.model = Some(selected.slug);
+                if provider_changed {
+                    self.context_usage = None;
+                }
+            }
+            format!("Selected {name} for this thread.")
+        } else {
+            self.next_model = Some(selected);
+            format!("Selected {name} for the next thread.")
+        };
+        self.output.lines(history::info_line(&notice, self.theme));
+        Ok(())
     }
 
     fn open_thread_picker(&mut self, ui: &mut Ui, project_open: bool) -> t3::Result<()> {
@@ -504,21 +613,18 @@ impl Session {
                 ));
             }
         }
-        let turn = t3::message(&self.project, thread_id, prompt)?;
+        let turn = t3::message(&self.project, thread_id, prompt, self.next_model.as_ref())?;
         self.print_message("user", prompt);
-        let prev = self.active.take();
-        self.active = Some(t3::Thread {
-            thread_id: turn.thread_id,
-            title,
-            status: turn.status.clone(),
-            active_run_id: None,
-            project_id: prev.as_ref().and_then(|t| t.project_id.clone()),
-            provider_instance_id: prev.as_ref().and_then(|t| t.provider_instance_id.clone()),
-            model: prev.as_ref().and_then(|t| t.model.clone()),
-            runtime_mode: prev.as_ref().and_then(|t| t.runtime_mode.clone()),
-            interaction_mode: prev.as_ref().and_then(|t| t.interaction_mode.clone()),
-            branch: prev.and_then(|t| t.branch),
-        });
+        self.record_submission(turn.thread_id, title, turn.status.clone(), None);
+        self.context_usage = if self.sink.is_some() {
+            self.active.as_ref().and_then(|thread| {
+                LiveConnection::thread_usage(&thread.thread_id)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
         if let Some(reply) = turn.reply {
             self.print_message("assistant", &reply);
         } else {
@@ -530,6 +636,47 @@ impl Session {
         Ok(())
     }
 
+    fn record_submission(
+        &mut self,
+        thread_id: String,
+        title: String,
+        status: String,
+        run_id: Option<String>,
+    ) {
+        if let Some(thread) = &mut self.active {
+            thread.status = status;
+            thread.active_run_id = run_id;
+            return;
+        }
+        let selected = self.next_model.take();
+        let metadata = t3::thread_details(&thread_id).ok();
+        self.context_usage = None;
+        self.active = Some(t3::Thread {
+            thread_id,
+            title,
+            status,
+            active_run_id: run_id,
+            project_id: metadata
+                .as_ref()
+                .and_then(|thread| thread.project_id.clone()),
+            provider_instance_id: metadata
+                .as_ref()
+                .and_then(|thread| thread.provider_instance_id.clone())
+                .or_else(|| selected.as_ref().map(|model| model.instance_id.clone())),
+            model: metadata
+                .as_ref()
+                .and_then(|thread| thread.model.clone())
+                .or_else(|| selected.map(|model| model.slug)),
+            runtime_mode: metadata
+                .as_ref()
+                .and_then(|thread| thread.runtime_mode.clone()),
+            interaction_mode: metadata
+                .as_ref()
+                .and_then(|thread| thread.interaction_mode.clone()),
+            branch: metadata.and_then(|thread| thread.branch),
+        });
+    }
+
     fn send_live(
         &mut self,
         prompt: &str,
@@ -537,23 +684,16 @@ impl Session {
         connection: Option<LiveConnection>,
     ) -> t3::Result<()> {
         let thread_id = self.active.as_ref().map(|thread| thread.thread_id.as_str());
-        let submission = t3::submit(&self.project, thread_id, prompt)?;
+        let submission = t3::submit(&self.project, thread_id, prompt, self.next_model.as_ref())?;
         self.print_message("user", prompt);
         let queued = submission.delivery.as_deref() == Some("queued");
         let status = if queued { "queued" } else { "running" }.to_owned();
-        let prev = self.active.take();
-        self.active = Some(t3::Thread {
-            thread_id: submission.thread_id.clone(),
+        self.record_submission(
+            submission.thread_id.clone(),
             title,
-            status: status.clone(),
-            active_run_id: submission.run_id.clone(),
-            project_id: prev.as_ref().and_then(|t| t.project_id.clone()),
-            provider_instance_id: prev.as_ref().and_then(|t| t.provider_instance_id.clone()),
-            model: prev.as_ref().and_then(|t| t.model.clone()),
-            runtime_mode: prev.as_ref().and_then(|t| t.runtime_mode.clone()),
-            interaction_mode: prev.as_ref().and_then(|t| t.interaction_mode.clone()),
-            branch: prev.and_then(|t| t.branch),
-        });
+            status.clone(),
+            submission.run_id.clone(),
+        );
         let Some(run_id) = submission.run_id else {
             self.output.lines(history::info_line(
                 "T3 Code accepted the message. Use /refresh to check the thread.",
@@ -959,7 +1099,7 @@ fn run() -> t3::Result<()> {
             if skills.is_empty() {
                 output.lines(history::info_line("No skills found.", theme));
             } else if ui.is_interactive() {
-                let mut overlay = Overlay::SkillPicker(SkillPickerOverlay::new(skills));
+                let mut overlay = Overlay::SkillPicker(CatalogPickerOverlay::skills(skills));
                 if let OverlayResult::Skill(name) =
                     ui.run_overlay(&mut overlay, || session.hud_state(project_open))?
                 {
