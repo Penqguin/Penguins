@@ -13,7 +13,7 @@ install_penguins() (
     case "$dest" in /*) ;; *) fail 'PENGUINS_INSTALL_DIR must be absolute.' ;; esac
 
     releases=https://github.com/Penqguin/Penguins/releases
-    latest=$(fetch -o /dev/null -w '%{url_effective}' "$releases/latest")
+    latest=$(fetch -o /dev/null -w '%{url_effective}' "$releases/latest?installer=$(date +%s)")
     case "$latest" in "$releases"/tag/*) tag=${latest##*/} ;; *) fail 'Could not find the latest release.' ;; esac
 
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/penguins.XXXXXXXX")
