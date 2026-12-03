@@ -1,0 +1,217 @@
+use serde::Deserialize;
+use std::io::{self, Write};
+use std::process::{Command, Output, Stdio};
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Thread {
+    pub thread_id: String,
+    pub title: String,
+    pub status: String,
+}
+
+#[derive(Deserialize)]
+pub struct Message {
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Deserialize)]
+pub struct Transcript {
+    pub thread: Thread,
+    pub messages: Vec<Message>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Turn {
+    pub thread_id: String,
+    pub status: String,
+    pub reply: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Submission {
+    pub thread_id: String,
+    pub run_id: Option<String>,
+    pub delivery: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadSession {
+    pub token: String,
+    pub session_id: String,
+}
+
+pub fn list(project: &str) -> Result<Vec<Thread>> {
+    validate_project(project)?;
+    decode_success(run(
+        &["thread", "list", "--json", "--project", project],
+        None,
+    )?)
+}
+
+pub fn show(thread_id: &str) -> Result<Transcript> {
+    decode_success(run(
+        &[
+            "thread",
+            "show",
+            "--json",
+            "--messages",
+            "20",
+            "--",
+            thread_id,
+        ],
+        None,
+    )?)
+}
+
+pub fn add_project(path: &str) -> Result<()> {
+    validate_project(path)?;
+    let output = run(&["project", "add", "--", path], None)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error(&output))
+    }
+}
+
+pub fn message(project: &str, thread_id: Option<&str>, message: &str) -> Result<Turn> {
+    validate_project(project)?;
+    let (action, destination) = thread_id.map_or(("start", project), |id| ("send", id));
+    let output = run(
+        &["thread", action, "--wait", "--json", "--", destination, "-"],
+        Some(message),
+    )?;
+    decode_turn(output)
+}
+
+pub fn submit(project: &str, thread_id: Option<&str>, message: &str) -> Result<Submission> {
+    validate_project(project)?;
+    let (action, destination) = thread_id.map_or(("start", project), |id| ("send", id));
+    decode_success(run(
+        &["thread", action, "--json", "--", destination, "-"],
+        Some(message),
+    )?)
+}
+
+impl ReadSession {
+    pub fn issue() -> Result<Self> {
+        let output = run(
+            &[
+                "auth",
+                "session",
+                "issue",
+                "--scope",
+                "orchestration:read",
+                "--ttl",
+                "1h",
+                "--label",
+                "Penguins",
+                "--json",
+            ],
+            None,
+        )?;
+        if !output.status.success() {
+            return Err("Could not authenticate the Penguins stream with T3 Code.".into());
+        }
+        Ok(serde_json::from_slice(&output.stdout)
+            .map_err(|_| "T3 Code returned an invalid stream session.")?)
+    }
+}
+
+impl Drop for ReadSession {
+    fn drop(&mut self) {
+        let _ = run(&["auth", "session", "revoke", "--", &self.session_id], None);
+    }
+}
+
+fn decode_turn(output: Output) -> Result<Turn> {
+    // T3 can exit unsuccessfully after accepting the prompt. Its JSON still
+    // identifies the thread and tells us whether it needs input or failed.
+    match serde_json::from_slice(&output.stdout) {
+        Ok(turn) => Ok(turn),
+        Err(_) if !output.status.success() => Err(command_error(&output)),
+        Err(error) => Err(format!("Unexpected T3 Code reply: {error}").into()),
+    }
+}
+
+fn validate_project(project: &str) -> Result<()> {
+    if project.is_empty() || project.starts_with('-') {
+        return Err("Use a project ID or a path such as ./my-project.".into());
+    }
+    Ok(())
+}
+
+fn run(args: &[&str], prompt: Option<&str>) -> Result<Output> {
+    let mut child = Command::new("t3")
+        .args(args)
+        .stdin(if prompt.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                "The T3 Code CLI (t3) was not found on PATH.".to_owned()
+            } else {
+                format!("Could not start the T3 Code CLI: {error}")
+            }
+        })?;
+
+    let write_result = prompt.map_or(Ok(()), |prompt| {
+        let mut stdin = child.stdin.take().expect("prompt input was piped");
+        stdin.write_all(prompt.as_bytes())
+    });
+    let output = child.wait_with_output()?;
+    if output.status.success() {
+        write_result?;
+    }
+    Ok(output)
+}
+
+fn decode_success<T: serde::de::DeserializeOwned>(output: Output) -> Result<T> {
+    if !output.status.success() {
+        return Err(command_error(&output));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("Unexpected T3 Code response: {error}").into())
+}
+
+fn command_error(output: &Output) -> Box<dyn std::error::Error> {
+    let message = String::from_utf8_lossy(&output.stderr);
+    let message = message.trim();
+    if message.is_empty() {
+        format!("T3 Code exited with {}.", output.status).into()
+    } else {
+        message.to_owned().into()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    #[test]
+    fn accepted_message_keeps_its_thread_id_when_t3_needs_input() {
+        let output = Output {
+            status: ExitStatus::from_raw(2 << 8),
+            stdout: br#"{"threadId":"example","status":"waiting","reply":null,"error":null}"#
+                .to_vec(),
+            stderr: b"Thread is waiting for input".to_vec(),
+        };
+        let turn = decode_turn(output).unwrap();
+        assert_eq!(turn.thread_id, "example");
+        assert_eq!(turn.status, "waiting");
+    }
+}
