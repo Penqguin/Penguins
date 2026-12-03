@@ -5,7 +5,9 @@ edition = "2024"
 rust-version = "1.95"
 
 [dependencies]
-rustyline = { version = "19.0.0", default-features = false, features = ["custom-bindings"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+ratatui-textarea = "0.9.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+textwrap = "0.16"
 tungstenite = "0.30.0"

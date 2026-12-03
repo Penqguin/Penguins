@@ -16,6 +16,12 @@ The thread selected in Penguins as the destination for the next message.
 **Transcript**  
 The conversation history shown for a thread.
 
+**Composer**:
+The place to write a message while viewing the active thread's transcript.
+
+**Draft**:
+An unsent message in the composer that remains editable as live replies arrive.
+
 **Turn**  
 One run of the agent in a T3 Code thread. It can continue while Penguins is closed.
 

@@ -4,18 +4,49 @@ use std::process::{Command, Output, Stdio};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Thread {
     pub thread_id: String,
     pub title: String,
     pub status: String,
+    pub active_run_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub provider_instance_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub runtime_mode: Option<String>,
+    #[serde(default)]
+    pub interaction_mode: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub title: String,
+    pub workspace_root: String,
+    #[serde(default)]
+    pub archived_at: Option<String>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Message {
     pub role: String,
     pub text: String,
+    pub run_id: Option<String>,
+}
+
+impl Message {
+    pub fn is_reply_to(&self, run_id: &str) -> bool {
+        self.role == "assistant" && self.run_id.as_deref() == Some(run_id)
+    }
 }
 
 #[derive(Deserialize)]
@@ -57,13 +88,21 @@ pub fn list(project: &str) -> Result<Vec<Thread>> {
 }
 
 pub fn show(thread_id: &str) -> Result<Transcript> {
+    show_with_history(thread_id, "20")
+}
+
+pub fn active_run(thread_id: &str) -> Result<Option<String>> {
+    Ok(show_with_history(thread_id, "0")?.thread.active_run_id)
+}
+
+fn show_with_history(thread_id: &str, messages: &str) -> Result<Transcript> {
     decode_success(run(
         &[
             "thread",
             "show",
             "--json",
             "--messages",
-            "20",
+            messages,
             "--",
             thread_id,
         ],
@@ -102,17 +141,13 @@ pub fn submit(project: &str, thread_id: Option<&str>, message: &str) -> Result<S
 
 impl ReadSession {
     pub fn issue() -> Result<Self> {
+        Self::issue_for("orchestration:read", "1h")
+    }
+
+    pub fn issue_for(scope: &str, ttl: &str) -> Result<Self> {
         let output = run(
             &[
-                "auth",
-                "session",
-                "issue",
-                "--scope",
-                "orchestration:read",
-                "--ttl",
-                "1h",
-                "--label",
-                "Penguins",
+                "auth", "session", "issue", "--scope", scope, "--ttl", ttl, "--label", "Penguins",
                 "--json",
             ],
             None,
@@ -123,6 +158,14 @@ impl ReadSession {
         Ok(serde_json::from_slice(&output.stdout)
             .map_err(|_| "T3 Code returned an invalid stream session.")?)
     }
+}
+
+pub fn command_id() -> Result<String> {
+    let output = Command::new("uuidgen").output()?;
+    if !output.status.success() {
+        return Err("Could not create a T3 Code command ID.".into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 impl Drop for ReadSession {

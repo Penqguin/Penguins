@@ -1,41 +1,101 @@
+mod commands;
+mod files;
+mod history;
 mod live;
+mod markdown;
+mod overlay;
+mod requests;
+mod skills;
 mod t3;
+mod theme;
+mod ui;
 mod watch;
 
+use commands::{Command, Intent};
+use files::FileIndex;
+use history::{SessionHeaderMeta, StatusCardMeta};
 use live::LiveConnection;
-use rustyline::error::ReadlineError;
-use rustyline::{Cmd, DefaultEditor, ExternalPrinter, KeyEvent};
-use std::io::{self, IsTerminal};
+use overlay::{
+    ActivityInspector, Overlay, OverlayResult, ProjectChoice, ProjectPickerOverlay,
+    SkillPickerOverlay, ThreadPickerOverlay,
+};
+use skills::SkillIndex;
+use std::collections::HashMap;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
-use watch::{Printer, Watch};
+use theme::Theme;
+use ui::{Action, Composer, HudState, Mode, Output, PromptHistory, Ui};
+use watch::{HistorySink, Watch};
 
-const HELP: &str = "Enter sends · Alt+Enter adds a line · Ctrl+D exits
-/threads         List threads in the current project
-/thread <number> Open a thread from the last list
-/new             Start a thread with your next message
-/project <path>  Switch to a registered project
-/add-project     Register and open the current directory
-/refresh         Reload the active thread
-/quit            Exit Penguins";
+#[derive(PartialEq, Eq, Hash)]
+enum DraftKey {
+    Thread(String),
+    NewThread(String),
+}
 
 struct Session {
     project: String,
     active: Option<t3::Thread>,
     threads: Vec<t3::Thread>,
-    printer: Option<Printer>,
+    output: Output,
+    sink: Option<HistorySink>,
     watch: Option<Watch>,
+    theme: Theme,
+    header_width: usize,
 }
 
 impl Session {
-    fn new(project: String, printer: Option<Printer>) -> Self {
+    fn new(project: String, output: Output, theme: Theme, header_width: usize) -> Self {
+        let sink = output.sink();
         Self {
             project,
             active: None,
             threads: Vec::new(),
-            printer,
+            output,
+            sink,
             watch: None,
+            theme,
+            header_width,
         }
+    }
+
+    fn project_name(&self) -> String {
+        std::path::Path::new(&self.project)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.project)
+            .to_owned()
+    }
+
+    fn active_provider(&self) -> Option<String> {
+        self.active
+            .as_ref()
+            .and_then(|t| t.provider_instance_id.clone())
+    }
+
+    fn emit_header(&self, project_open: bool) {
+        let active = self.active.as_ref();
+        let live_status = self
+            .watch
+            .as_ref()
+            .map(Watch::status)
+            .filter(|s| !s.is_empty())
+            .or_else(|| active.map(|t| t.status.clone()));
+        let meta = SessionHeaderMeta {
+            model: active.and_then(|t| t.model.as_deref()),
+            provider: active.and_then(|t| t.provider_instance_id.as_deref()),
+            runtime_mode: active.and_then(|t| t.runtime_mode.as_deref()),
+            directory: &self.project,
+            branch: active.and_then(|t| t.branch.as_deref()),
+            thread_title: active.map(|t| t.title.as_str()),
+            thread_status: live_status.as_deref(),
+            project_open,
+        };
+        self.output.lines(history::session_header(
+            &meta,
+            self.header_width,
+            self.theme,
+        ));
     }
 
     fn open_project(&mut self, project: String) -> t3::Result<()> {
@@ -46,100 +106,369 @@ impl Session {
             .transpose()?;
         self.project = project;
         self.threads = threads;
-        self.active = None;
+        self.active = transcript.as_ref().map(|t| t.thread.clone());
         self.watch = None;
+        self.emit_header(true);
         if let Some(transcript) = transcript {
-            self.show_transcript(transcript);
+            self.show_transcript(transcript, false);
         }
         Ok(())
     }
 
-    fn show_transcript(&mut self, transcript: t3::Transcript) {
+    fn show_transcript(&mut self, transcript: t3::Transcript, emit_divider: bool) {
         if self.active.as_ref().map(|thread| &thread.thread_id)
             != Some(&transcript.thread.thread_id)
         {
             self.watch = None;
         }
-        for message in transcript.messages {
-            print_message(&message.role, &message.text);
+        let thread = transcript.thread;
+        if emit_divider {
+            self.output.lines(history::thread_divider(
+                &thread.title,
+                &thread.status,
+                thread.model.as_deref(),
+                self.theme,
+            ));
         }
-        self.active = Some(transcript.thread);
+        if thread.active_run_id.is_some()
+            && self.watch.is_none()
+            && let Some(sink) = &self.sink
+        {
+            match LiveConnection::open().and_then(|connection| {
+                Watch::start(
+                    thread.thread_id.clone(),
+                    self.project.clone(),
+                    self.theme,
+                    connection,
+                    sink.clone(),
+                )
+            }) {
+                Ok(watch) => self.watch = Some(watch),
+                Err(error) => self.report_resume_error(&*error),
+            }
+        }
+        // The live snapshot supplies replies for the active run, including text
+        // received after the CLI fetched the transcript.
+        let resume = thread.active_run_id.as_ref().zip(self.watch.as_ref());
+        for message in &transcript.messages {
+            if !resume.is_some_and(|(run_id, _)| message.is_reply_to(run_id)) {
+                self.print_message(&message.role, &message.text);
+            }
+        }
+        if let Some((run_id, watch)) = resume
+            && let Err(error) = watch.follow(run_id.clone(), thread.status.clone())
+        {
+            self.watch = None;
+            for message in &transcript.messages {
+                if message.is_reply_to(run_id) {
+                    self.print_message(&message.role, &message.text);
+                }
+            }
+            self.report_resume_error(&*error);
+        }
+        if thread.status == "waiting" && self.watch.is_none() {
+            self.output.lines(history::info_line(
+                "T3 Code is waiting. Use /requests to check for an approval or question.",
+                self.theme,
+            ));
+        }
+        self.active = Some(thread);
     }
 
-    fn handle(&mut self, line: &str) -> t3::Result<bool> {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return Ok(true);
-        }
+    fn report_resume_error(&self, error: &dyn std::error::Error) {
+        self.output.lines(history::error_line(
+            &format!(
+                "Could not resume live replies. Use /refresh to try again. {}",
+                terminal_text(&error.to_string())
+            ),
+            self.theme,
+        ));
+    }
 
-        let (command, argument) = trimmed
-            .split_once(char::is_whitespace)
-            .unwrap_or((trimmed, ""));
-        match (command, argument.trim()) {
-            ("/quit", "") => return Ok(false),
-            ("/help", "") => println!("{HELP}"),
-            ("/new", "") => {
+    fn hud_state(&self, project_open: bool) -> HudState {
+        let watch_hud = self.watch.as_ref().map(Watch::hud).unwrap_or_default();
+        let active = self.active.as_ref();
+        let status = if !project_open {
+            "no project".to_owned()
+        } else if watch_hud.active && !watch_hud.status.is_empty() {
+            watch_hud.status.clone()
+        } else {
+            active.map_or_else(|| "idle".to_owned(), |t| t.status.clone())
+        };
+        let running = watch_hud.active
+            && !matches!(
+                status.as_str(),
+                "waiting" | "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back"
+            );
+        HudState {
+            project_name: self.project_name(),
+            project_root: self.project.clone(),
+            branch: active.and_then(|t| t.branch.clone()),
+            model: active.and_then(|t| t.model.clone()),
+            thread_title: active.map(|t| t.title.clone()),
+            status,
+            running,
+            elapsed: watch_hud.elapsed,
+            activity: watch_hud.activity,
+            streaming_preview: watch_hud.streaming_preview,
+            queued_prompts: watch_hud.queued_prompts,
+            pending_request_id: watch_hud
+                .pending_request
+                .as_ref()
+                .map(|r| r.id().to_owned()),
+            pending_request_summary: watch_hud.pending_request.as_ref().map(|r| {
+                r.summary()
+                    .lines()
+                    .next()
+                    .unwrap_or("Input requested")
+                    .to_owned()
+            }),
+            project_open,
+        }
+    }
+
+    fn status_summary(&self) -> String {
+        let project = self.project_name();
+        match &self.active {
+            Some(active) => format!(
+                "{} · {} · {}",
+                one_line(&project),
+                one_line(&active.title),
+                one_line(
+                    &self
+                        .watch
+                        .as_ref()
+                        .map_or_else(|| active.status.clone(), Watch::status)
+                )
+            ),
+            None => format!("{} · new thread", one_line(&project)),
+        }
+    }
+
+    fn handle(&mut self, intent: Intent<'_>, ui: &mut Ui, project_open: bool) -> t3::Result<bool> {
+        let (definition, argument) =
+            match intent {
+                Intent::Prompt(prompt) => {
+                    if !prompt.trim().is_empty() {
+                        self.send(prompt)?;
+                    }
+                    return Ok(true);
+                }
+                Intent::Command(definition, argument) if definition.accepts(argument) => {
+                    (definition, argument)
+                }
+                Intent::Command(definition, _) => {
+                    return Err(format!("Use {}.", definition.usage()).into());
+                }
+                Intent::Unknown => return Err(
+                    "Unknown command. Use /help. Begin a message with // to send a literal slash."
+                        .into(),
+                ),
+            };
+
+        match definition.command {
+            Command::Quit => return Ok(false),
+            Command::Help => {
+                let entries = commands::help_entries();
+                let refs: Vec<(&str, &str)> =
+                    entries.iter().map(|(u, h)| (u.as_str(), *h)).collect();
+                self.output.lines(history::help_card(&refs, self.theme));
+            }
+            Command::Stop => self.stop()?,
+            Command::New => {
                 self.watch = None;
                 self.active = None;
+                self.output.lines(history::info_line(
+                    "Started a fresh thread. Send a message to begin.",
+                    self.theme,
+                ));
             }
-            ("/threads", "") => {
-                self.threads = t3::list(&self.project)?;
+            Command::Threads => {
+                if ui.is_interactive() {
+                    self.open_thread_picker(ui, project_open)?;
+                } else {
+                    self.threads = t3::list(&self.project)?;
+                    if self.threads.is_empty() {
+                        self.output.line("This project has no threads yet.");
+                    }
+                    for (index, thread) in self.threads.iter().enumerate() {
+                        let selected = self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.thread_id == thread.thread_id);
+                        let marker = if selected { ">" } else { " " };
+                        self.output.line(format_args!(
+                            "{marker} {}. {} · {}",
+                            index + 1,
+                            one_line(&thread.title),
+                            one_line(&thread.status)
+                        ));
+                    }
+                }
+            }
+            Command::Thread => {
                 if self.threads.is_empty() {
-                    println!("This project has no threads yet.");
+                    self.threads = t3::list(&self.project)?;
                 }
-                for (index, thread) in self.threads.iter().enumerate() {
-                    let selected = self
-                        .active
-                        .as_ref()
-                        .is_some_and(|active| active.thread_id == thread.thread_id);
-                    let marker = if selected { ">" } else { " " };
-                    println!(
-                        "{marker} {}. {} · {}",
-                        index + 1,
-                        one_line(&thread.title),
-                        one_line(&thread.status)
-                    );
-                }
-            }
-            ("/thread", number) => {
-                let index = number
+                let index = argument
                     .parse::<usize>()
                     .ok()
                     .and_then(|number| number.checked_sub(1));
                 let thread = index
                     .and_then(|index| self.threads.get(index))
                     .ok_or("Use /threads and choose a listed number with /thread <number>.")?;
-                self.show_transcript(t3::show(&thread.thread_id)?);
+                self.show_transcript(t3::show(&thread.thread_id)?, true);
             }
-            ("/project", path) if !path.is_empty() => self.open_project(path.to_owned())?,
-            ("/add-project", "") => {
-                let path = std::env::current_dir()?;
-                let path = path
-                    .to_str()
-                    .ok_or("The current directory is not valid UTF-8.")?;
-                t3::add_project(path)?;
-                self.open_project(path.to_owned())?;
-            }
-            ("/refresh", "") => {
-                if let Some(active) = &self.active {
-                    self.show_transcript(t3::show(&active.thread_id)?);
+            Command::Project => {
+                if argument.is_empty() {
+                    if ui.is_interactive() {
+                        let cwd = current_dir_string()?;
+                        self.open_project_picker(ui, &cwd, project_open)?;
+                    } else {
+                        return Err("Use /project <path>.".into());
+                    }
                 } else {
-                    println!("No active thread. Use /threads to choose one.");
+                    self.open_project(argument.to_owned())?;
                 }
             }
-            (command, _) if command.starts_with('/') && !command.starts_with("//") => {
-                return Err("Unknown command or invalid arguments. Use /help. Begin a message with // to send a literal slash.".into());
+            Command::AddProject => {
+                let path = current_dir_string()?;
+                t3::add_project(&path)?;
+                self.open_project(path)?;
             }
-            _ => {
-                let prompt = if line.starts_with("//") {
-                    &line[1..]
-                } else {
-                    line
+            Command::Status => {
+                let hud = self.hud_state(project_open);
+                let active = self.active.as_ref();
+                let activity_count = self.watch.as_ref().map_or(0, |w| w.activity_log().len());
+                let meta = StatusCardMeta {
+                    project_name: &hud.project_name,
+                    project_root: &self.project,
+                    branch: hud.branch.as_deref(),
+                    thread_title: hud.thread_title.as_deref(),
+                    thread_id: active.map(|t| t.thread_id.as_str()),
+                    status: &hud.status,
+                    model: hud.model.as_deref(),
+                    provider: active.and_then(|t| t.provider_instance_id.as_deref()),
+                    runtime_mode: active.and_then(|t| t.runtime_mode.as_deref()),
+                    activity_count,
+                    queued_count: hud.queued_prompts.len(),
+                    pending_requests: usize::from(hud.pending_request_id.is_some()),
                 };
-                self.send(prompt)?;
+                self.output
+                    .lines(history::status_card(&meta, ui.terminal_width(), self.theme));
             }
+            Command::Skills => unreachable!("skills are handled by the input loop"),
+            Command::Activity => {
+                if ui.is_interactive() {
+                    self.open_activity(ui)?;
+                } else {
+                    self.output.lines(history::info_line(
+                        "Activity inspector requires an interactive terminal.",
+                        self.theme,
+                    ));
+                }
+            }
+            Command::Clear => {
+                ui.clear_screen()?;
+                self.emit_header(project_open);
+            }
+            Command::Refresh => {
+                if let Some(active) = &self.active {
+                    self.show_transcript(t3::show(&active.thread_id)?, true);
+                } else {
+                    self.output.lines(history::info_line(
+                        "No active thread. Use /threads to choose one.",
+                        self.theme,
+                    ));
+                }
+            }
+            Command::Requests => unreachable!("requests are handled by the input loop"),
         }
         Ok(true)
+    }
+
+    fn open_thread_picker(&mut self, ui: &mut Ui, project_open: bool) -> t3::Result<()> {
+        self.threads = t3::list(&self.project)?;
+        if self.threads.is_empty() {
+            self.output.lines(history::info_line(
+                "This project has no threads yet. Send a message to start one.",
+                self.theme,
+            ));
+            return Ok(());
+        }
+        let mut overlay = Overlay::ThreadPicker(ThreadPickerOverlay::new(
+            self.threads.clone(),
+            self.active.as_ref().map(|t| t.thread_id.clone()),
+        ));
+        match ui.run_overlay(&mut overlay, || self.hud_state(project_open))? {
+            OverlayResult::Thread(thread_id) => {
+                self.show_transcript(t3::show(&thread_id)?, true);
+            }
+            OverlayResult::Cancelled => {}
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn open_project_picker(
+        &mut self,
+        ui: &mut Ui,
+        cwd: &str,
+        project_open: bool,
+    ) -> t3::Result<bool> {
+        let projects = LiveConnection::list_projects().unwrap_or_default();
+        let offer_register = !projects.iter().any(|p| p.workspace_root == cwd);
+        if projects.is_empty() && !offer_register {
+            self.output.lines(history::info_line(
+                "No projects available. Use /project <path> or /add-project.",
+                self.theme,
+            ));
+            return Ok(false);
+        }
+        let mut overlay = Overlay::ProjectPicker(ProjectPickerOverlay::new(
+            projects,
+            project_open.then(|| self.project.clone()),
+            cwd.to_owned(),
+            offer_register,
+        ));
+        match ui.run_overlay(&mut overlay, || self.hud_state(project_open))? {
+            OverlayResult::Project(ProjectChoice::Open(root)) => {
+                self.open_project(root)?;
+                Ok(true)
+            }
+            OverlayResult::Project(ProjectChoice::RegisterCwd) => {
+                t3::add_project(cwd)?;
+                self.open_project(cwd.to_owned())?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn open_activity(&self, ui: &mut Ui) -> t3::Result<()> {
+        let Some(active) = &self.active else {
+            self.output.lines(history::info_line(
+                "No active thread. Start or select a thread first.",
+                self.theme,
+            ));
+            return Ok(());
+        };
+        let items = match &self.watch {
+            Some(watch) => {
+                let log = watch.activity_log();
+                if log.is_empty() {
+                    LiveConnection::thread_activity(&active.thread_id).unwrap_or_default()
+                } else {
+                    log
+                }
+            }
+            None => LiveConnection::thread_activity(&active.thread_id)?,
+        };
+        ui.suspend_for_alt_screen()?;
+        let res = ActivityInspector::run(&active.title, &items, &self.project, self.theme);
+        ui.resume_after_alt_screen()?;
+        res?;
+        Ok(())
     }
 
     fn send(&mut self, prompt: &str) -> t3::Result<()> {
@@ -166,25 +495,37 @@ impl Session {
                 return self.send_live(prompt, title, Some(connection));
             }
             Err(error) => {
-                eprintln!(
-                    "Live replies unavailable. Waiting for the completed reply. {}",
-                    terminal_text(&error.to_string())
-                );
+                self.output.lines(history::info_line(
+                    &format!(
+                        "Live replies unavailable. Waiting for completed reply. {}",
+                        terminal_text(&error.to_string())
+                    ),
+                    self.theme,
+                ));
             }
         }
         let turn = t3::message(&self.project, thread_id, prompt)?;
+        self.print_message("user", prompt);
+        let prev = self.active.take();
         self.active = Some(t3::Thread {
             thread_id: turn.thread_id,
             title,
             status: turn.status.clone(),
+            active_run_id: None,
+            project_id: prev.as_ref().and_then(|t| t.project_id.clone()),
+            provider_instance_id: prev.as_ref().and_then(|t| t.provider_instance_id.clone()),
+            model: prev.as_ref().and_then(|t| t.model.clone()),
+            runtime_mode: prev.as_ref().and_then(|t| t.runtime_mode.clone()),
+            interaction_mode: prev.as_ref().and_then(|t| t.interaction_mode.clone()),
+            branch: prev.and_then(|t| t.branch),
         });
         if let Some(reply) = turn.reply {
-            print_message("assistant", &reply);
+            self.print_message("assistant", &reply);
         } else {
-            Self::print_turn_status(&turn.status);
+            self.print_turn_status(&turn.status);
         }
         if let Some(error) = turn.error {
-            print_message("error", &error);
+            self.print_message("error", &error);
         }
         Ok(())
     }
@@ -197,45 +538,69 @@ impl Session {
     ) -> t3::Result<()> {
         let thread_id = self.active.as_ref().map(|thread| thread.thread_id.as_str());
         let submission = t3::submit(&self.project, thread_id, prompt)?;
+        self.print_message("user", prompt);
         let queued = submission.delivery.as_deref() == Some("queued");
         let status = if queued { "queued" } else { "running" }.to_owned();
+        let prev = self.active.take();
         self.active = Some(t3::Thread {
             thread_id: submission.thread_id.clone(),
             title,
             status: status.clone(),
+            active_run_id: submission.run_id.clone(),
+            project_id: prev.as_ref().and_then(|t| t.project_id.clone()),
+            provider_instance_id: prev.as_ref().and_then(|t| t.provider_instance_id.clone()),
+            model: prev.as_ref().and_then(|t| t.model.clone()),
+            runtime_mode: prev.as_ref().and_then(|t| t.runtime_mode.clone()),
+            interaction_mode: prev.as_ref().and_then(|t| t.interaction_mode.clone()),
+            branch: prev.and_then(|t| t.branch),
         });
         let Some(run_id) = submission.run_id else {
-            println!("T3 Code accepted the message. Use /refresh to check the thread.");
+            self.output.lines(history::info_line(
+                "T3 Code accepted the message. Use /refresh to check the thread.",
+                self.theme,
+            ));
             return Ok(());
         };
         if queued {
-            println!("Queued in T3 Code.");
+            if let Some(watch) = &self.watch {
+                watch.push_queued(prompt.to_owned());
+            }
+            self.output
+                .lines(history::queued_notice(prompt, self.theme));
         }
-        match (connection, &self.printer) {
-            (Some(connection), Some(printer)) => {
-                self.watch = Some(Watch::start(
+        match (connection, &self.sink) {
+            (Some(connection), Some(sink)) => {
+                match Watch::start(
                     submission.thread_id,
+                    self.project.clone(),
+                    self.theme,
                     connection,
-                    printer.clone(),
-                )?);
+                    sink.clone(),
+                ) {
+                    Ok(watch) => self.watch = Some(watch),
+                    Err(error) => {
+                        self.report_resume_error(&*error);
+                        return Ok(());
+                    }
+                }
             }
             (Some(mut connection), None) => {
                 if queued {
-                    println!("Use /refresh to check the thread.");
+                    self.output.line("Use /refresh to check the thread.");
                 } else {
-                    println!("Waiting for T3 Code…");
+                    self.output.line("Waiting for T3 Code…");
                     let active = self.active.as_mut().unwrap();
                     match connection.wait(&active.thread_id, &run_id) {
                         Ok(status) => {
-                            Self::print_turn_status(&status);
-                            active.status = status;
+                            active.status.clone_from(&status);
+                            self.print_turn_status(&status);
                         }
                         Err(error) => {
                             active.status = "unknown".to_owned();
-                            eprintln!(
+                            self.output.line(format_args!(
                                 "Live replies stopped. Use /refresh to check the thread. {}",
                                 terminal_text(&error.to_string())
-                            );
+                            ));
                         }
                     }
                 }
@@ -243,46 +608,141 @@ impl Session {
             }
             (None, _) => {}
         }
-        self.watch.as_ref().unwrap().follow(run_id, status)
+        if let Some(watch) = &self.watch
+            && let Err(error) = watch.follow(run_id, status)
+        {
+            self.watch = None;
+            self.report_resume_error(&*error);
+        }
+        Ok(())
     }
 
-    fn print_turn_status(status: &str) {
+    fn print_turn_status(&self, status: &str) {
         if status == "waiting" {
-            println!("This thread needs input in T3 Code. Use /refresh here after responding.");
+            self.output.lines(history::info_line(
+                "This thread needs input in T3 Code. Use /refresh here after responding.",
+                self.theme,
+            ));
         } else if status != "completed" {
-            println!("Turn {}.", one_line(status));
+            self.output.lines(history::info_line(
+                &format!("Turn {}.", one_line(status)),
+                self.theme,
+            ));
         }
     }
 
-    fn status(&self) -> String {
+    fn stop(&self) -> t3::Result<()> {
+        let Some(thread) = &self.active else {
+            self.output
+                .lines(history::info_line("No active thread.", self.theme));
+            return Ok(());
+        };
+        let Some(run_id) = t3::active_run(&thread.thread_id)? else {
+            self.output
+                .lines(history::info_line("No active turn to stop.", self.theme));
+            return Ok(());
+        };
+        LiveConnection::stop(&thread.thread_id, &run_id)?;
+        self.output.lines(history::info_line(
+            "T3 Code accepted the stop request. Queued follow-ups are held.",
+            self.theme,
+        ));
+        Ok(())
+    }
+
+    fn resolve_request(
+        &self,
+        ui: &mut Ui,
+        request: &requests::Request,
+        from_watch: bool,
+        project_open: bool,
+    ) -> t3::Result<bool> {
+        let Some(active) = &self.active else {
+            return Ok(false);
+        };
+        let response = if ui.is_interactive() {
+            let mut overlay = Overlay::from_request(request);
+            match ui.run_overlay(&mut overlay, || self.hud_state(project_open))? {
+                OverlayResult::Approval(resp) | OverlayResult::Question(resp) => resp,
+                _ => return Ok(false),
+            }
+        } else {
+            self.output.line(format_args!("\n{}", request.summary()));
+            match request.response_plain(&self.output, || self.status_summary())? {
+                requests::Input::Answer(response) => response,
+                requests::Input::Back => return Ok(false),
+                requests::Input::Stop => {
+                    self.stop()?;
+                    return Ok(true);
+                }
+            }
+        };
+
+        if from_watch && let Some(watch) = &self.watch {
+            let pending = match watch.still_pending(request.id()) {
+                Some(pending) => pending,
+                None => LiveConnection::pending_requests(&active.thread_id)?
+                    .iter()
+                    .any(|candidate| candidate.id() == request.id()),
+            };
+            if !pending {
+                watch.mark_answered(request.id());
+                self.output.lines(history::info_line(
+                    "That request is no longer pending.",
+                    self.theme,
+                ));
+                return Ok(true);
+            }
+        }
+        LiveConnection::respond(&active.thread_id, request.id(), response)?;
+        if let Some(watch) = &self.watch {
+            watch.mark_answered(request.id());
+        }
+        self.output.lines(history::info_line(
+            "Response accepted by T3 Code.",
+            self.theme,
+        ));
+        Ok(true)
+    }
+
+    fn draft_key(&self) -> DraftKey {
         match &self.active {
-            Some(active) => format!(
-                "{} · {} · {}",
-                one_line(&self.project),
-                one_line(&active.title),
-                one_line(
-                    &self
-                        .watch
-                        .as_ref()
-                        .map_or_else(|| active.status.clone(), Watch::status)
-                )
-            ),
-            None => format!("{} · new thread", one_line(&self.project)),
+            Some(thread) => DraftKey::Thread(thread.thread_id.clone()),
+            None => DraftKey::NewThread(self.project.clone()),
+        }
+    }
+
+    fn print_message(&self, role: &str, message: &str) {
+        match role {
+            "user" => self
+                .output
+                .lines(history::user_message(message, self.theme)),
+            "assistant" => self
+                .output
+                .lines(history::assistant_message(message, self.theme)),
+            "error" => self.output.lines(history::error_line(message, self.theme)),
+            _ => self.output.lines(history::info_line(
+                &format!("{}: {}", one_line(role), message),
+                self.theme,
+            )),
         }
     }
 }
 
-fn print_message(role: &str, message: &str) {
-    println!("\n{}\n{}\n", one_line(role), terminal_text(message));
+fn current_dir_string() -> t3::Result<String> {
+    std::env::current_dir()?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "The current directory is not valid UTF-8.".into())
 }
 
-fn terminal_text(text: &str) -> String {
+pub fn terminal_text(text: &str) -> String {
     text.chars()
         .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
         .collect()
 }
 
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     terminal_text(text)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -290,80 +750,259 @@ fn one_line(text: &str) -> String {
 }
 
 fn run() -> t3::Result<()> {
-    let project = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+    let project_arg = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [] => ".".to_owned(),
+        [flag] if matches!(flag.as_str(), "-V" | "--version") => {
+            println!("penguins {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         [flag] if matches!(flag.as_str(), "-h" | "--help") => {
-            println!("Usage: penguins [--project <id-or-path>]\n\n{HELP}");
+            println!(
+                "Usage: penguins [--project <id-or-path>]\n\n{}",
+                commands::help()
+            );
             return Ok(());
         }
         [flag, project] if flag == "--project" => project.clone(),
         _ => return Err("Usage: penguins [--project <id-or-path>]".into()),
     };
-    let project = if project == "." {
-        std::env::current_dir()?
-            .into_os_string()
-            .into_string()
-            .map_err(|_| "The current directory is not valid UTF-8.")?
+    let explicit_project = project_arg != ".";
+    let cwd = current_dir_string()?;
+    let project = if explicit_project {
+        project_arg
     } else {
-        project
+        cwd.clone()
     };
 
-    let mut editor = DefaultEditor::new()?;
-    editor.bind_sequence(KeyEvent::alt('\r'), Cmd::Newline);
-    let color = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-    if color {
-        println!("\x1b[36mpenguins\x1b[0m  ·  /help");
-    } else {
-        println!("penguins  ·  /help");
-    }
-    let printer: Option<Printer> = editor.create_external_printer().ok().map(|printer| {
-        let printer = Mutex::new(printer);
-        Arc::new(move |text| {
-            printer
-                .lock()
-                .unwrap()
-                .print(text)
-                .map_err(io::Error::other)
-        }) as Printer
-    });
-    let mut session = Session::new(project.clone(), printer);
+    let theme = Theme::detect();
+    let (mut ui, output) = Ui::open(theme)?;
+    let mut session = Session::new(project.clone(), output.clone(), theme, ui.terminal_width());
     let mut project_open = true;
     if let Err(error) = session.open_project(project) {
-        eprintln!("{}", terminal_text(&error.to_string()));
-        eprintln!("Use /project <id-or-path> or /add-project to open a project.");
+        session.emit_header(false);
+        output.lines(history::error_line(&error.to_string(), theme));
+        output.lines(history::info_line(
+            "Select a project or use /add-project to register this folder.",
+            theme,
+        ));
         project_open = false;
+        if ui.is_interactive()
+            && let Ok(true) = session.open_project_picker(&mut ui, &cwd, false)
+        {
+            project_open = true;
+        }
     }
 
+    let mut drafts = HashMap::<_, Composer>::new();
+    let mut prompt_history = PromptHistory::default();
+    let mut file_index = FileIndex::new(session.project.clone());
+    let mut skill_index = SkillIndex::new(session.project.clone(), session.active_provider());
+    let mut deferred_request_id: Option<String> = None;
+
     loop {
-        if project_open {
-            println!("{}", session.status());
+        file_index.set_root(session.project.clone());
+        skill_index.set_context(session.project.clone(), session.active_provider());
+        let active_req_id = session
+            .watch
+            .as_ref()
+            .and_then(|w| w.request())
+            .map(|r| r.id().to_owned());
+        if active_req_id != deferred_request_id {
+            deferred_request_id = None;
         }
-        match editor.readline(if project_open { "› " } else { "project › " }) {
-            Ok(line) => {
-                let command = line.split_whitespace().next().unwrap_or_default();
-                if !project_open
-                    && !matches!(
-                        command,
-                        "" | "/project" | "/add-project" | "/help" | "/quit"
-                    )
-                {
-                    eprintln!("Open a project before chatting.");
-                    continue;
-                }
-                editor.add_history_entry(&line)?;
-                match session.handle(&line) {
-                    Ok(false) => return Ok(()),
-                    Ok(true) if matches!(command, "/project" | "/add-project") => {
-                        project_open = true
+
+        let draft = drafts.entry(session.draft_key()).or_default();
+        let placeholder = if project_open {
+            "Ask Penguins anything… (/ commands, $ skills, @ files)"
+        } else {
+            "Use /project or /add-project to open a workspace…"
+        };
+        let action = ui.read(
+            draft,
+            Mode::Composer { project_open },
+            placeholder,
+            || session.hud_state(project_open),
+            &mut file_index,
+            &mut skill_index,
+            &mut prompt_history,
+            deferred_request_id.as_deref(),
+        )?;
+
+        let (line, command_mode) = match action {
+            Action::Submit(line) => (line, false),
+            Action::CommandPalette => {
+                let mut command = Composer::new("/");
+                match ui.read(
+                    &mut command,
+                    Mode::Command { project_open },
+                    "Type a /command…",
+                    || session.hud_state(project_open),
+                    &mut file_index,
+                    &mut skill_index,
+                    &mut prompt_history,
+                    None,
+                )? {
+                    Action::Submit(line) => (line, true),
+                    Action::OpenThreadPicker => {
+                        if let Err(error) = session.open_thread_picker(&mut ui, project_open) {
+                            output.lines(history::error_line(&error.to_string(), theme));
+                        }
+                        continue;
                     }
-                    Ok(true) => {}
-                    Err(error) => eprintln!("{}", terminal_text(&error.to_string())),
+                    Action::OpenActivity => {
+                        if let Err(error) = session.open_activity(&mut ui) {
+                            output.lines(history::error_line(&error.to_string(), theme));
+                        }
+                        continue;
+                    }
+                    Action::ClearScreen => {
+                        ui.clear_screen()?;
+                        session.emit_header(project_open);
+                        continue;
+                    }
+                    Action::Exit => return Ok(()),
+                    _ => continue,
                 }
             }
-            Err(ReadlineError::Interrupted) => continue,
-            Err(ReadlineError::Eof) => return Ok(()),
-            Err(error) => return Err(error.into()),
+            Action::OpenRequest => {
+                if let Some(request) = session.watch.as_ref().and_then(Watch::request) {
+                    let req_id = request.id().to_owned();
+                    match session.resolve_request(&mut ui, &request, true, project_open) {
+                        Ok(true) => deferred_request_id = None,
+                        Ok(false) => deferred_request_id = Some(req_id),
+                        Err(error) => {
+                            output.lines(history::error_line(&error.to_string(), theme));
+                        }
+                    }
+                }
+                continue;
+            }
+            Action::OpenThreadPicker => {
+                if let Err(error) = session.open_thread_picker(&mut ui, project_open) {
+                    output.lines(history::error_line(&error.to_string(), theme));
+                }
+                continue;
+            }
+            Action::OpenActivity => {
+                if let Err(error) = session.open_activity(&mut ui) {
+                    output.lines(history::error_line(&error.to_string(), theme));
+                }
+                continue;
+            }
+            Action::Interrupt => {
+                if let Err(error) = session.stop() {
+                    output.lines(history::error_line(&error.to_string(), theme));
+                }
+                continue;
+            }
+            Action::ClearScreen => {
+                ui.clear_screen()?;
+                session.emit_header(project_open);
+                continue;
+            }
+            Action::Back => continue,
+            Action::Exit => return Ok(()),
+        };
+
+        let intent = commands::parse(&line);
+        let is_command = !matches!(intent, Intent::Prompt(_));
+        if is_command && !command_mode {
+            *draft = Composer::default();
         }
+
+        if !intent.available(project_open) {
+            output.lines(history::info_line("Open a project before chatting.", theme));
+            continue;
+        }
+        if command_mode && !is_command {
+            output.lines(history::info_line("Choose a slash command.", theme));
+            continue;
+        }
+
+        let explicit_request =
+            matches!(intent, Intent::Command(entry, "") if entry.command == Command::Requests);
+        if explicit_request || !is_command {
+            let mut pending = session.watch.as_ref().and_then(Watch::request);
+            let from_watch = pending.is_some();
+            if explicit_request
+                && pending.is_none()
+                && let Some(active) = &session.active
+            {
+                match LiveConnection::pending_requests(&active.thread_id) {
+                    Ok(requests) => pending = requests.into_iter().next(),
+                    Err(error) => {
+                        output.lines(history::error_line(&error.to_string(), theme));
+                        continue;
+                    }
+                }
+            }
+            if let Some(request) = pending {
+                let req_id = request.id().to_owned();
+                match session.resolve_request(&mut ui, &request, from_watch, project_open) {
+                    Ok(true) => deferred_request_id = None,
+                    Ok(false) => deferred_request_id = Some(req_id),
+                    Err(error) => output.lines(history::error_line(&error.to_string(), theme)),
+                }
+                continue;
+            }
+            if explicit_request {
+                output.lines(history::info_line(
+                    "No pending approval or question.",
+                    theme,
+                ));
+                continue;
+            }
+        }
+
+        if matches!(intent, Intent::Command(entry, "") if entry.command == Command::Skills) {
+            let skills = skill_index.all().to_vec();
+            if skills.is_empty() {
+                output.lines(history::info_line("No skills found.", theme));
+            } else if ui.is_interactive() {
+                let mut overlay = Overlay::SkillPicker(SkillPickerOverlay::new(skills));
+                if let OverlayResult::Skill(name) =
+                    ui.run_overlay(&mut overlay, || session.hud_state(project_open))?
+                {
+                    draft.append_skill(&name);
+                }
+            } else {
+                for skill in &skills {
+                    if skill.description.is_empty() {
+                        output.line(format_args!("${}", skill.name));
+                    } else {
+                        output.line(format_args!("${:<20} {}", skill.name, skill.description));
+                    }
+                }
+            }
+            continue;
+        }
+
+        let opens_project = matches!(
+            intent,
+            Intent::Command(entry, _) if matches!(entry.command, Command::Project | Command::AddProject)
+        );
+        let is_prompt = matches!(intent, Intent::Prompt(p) if !p.trim().is_empty());
+        match session.handle(intent, &mut ui, project_open) {
+            Ok(false) => return Ok(()),
+            Ok(true) => {
+                if is_prompt {
+                    prompt_history.push(&line);
+                }
+                if !command_mode {
+                    *draft = Composer::default();
+                }
+                if opens_project
+                    && !session.project.is_empty()
+                    && t3::list(&session.project).is_ok()
+                {
+                    project_open = true;
+                }
+            }
+            Err(error) => {
+                output.lines(history::error_line(&error.to_string(), theme));
+            }
+        }
+        let _ = ui.flush();
     }
 }
 

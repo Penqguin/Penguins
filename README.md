@@ -1,32 +1,46 @@
 # Penguins
 
-Penguins brings T3 Code chat to the terminal. The first version connects to T3 Code on the same Mac.
+Penguins brings T3 Code chat to the terminal with a Codex-style TUI. The first version connects to T3 Code on the same Mac.
+
+## Install on macOS
+
+Download the [v0.1.0 installer](https://github.com/Penqguin/Penguins/releases/download/v0.1.0/install.sh) for Apple silicon or Intel. It checks the release archive's SHA-256 checksum and installs to `~/.local/bin`. Set `PENGUINS_INSTALL_DIR` to use a different absolute directory.
+
+```sh
+curl -fsSLO https://github.com/Penqguin/Penguins/releases/download/v0.1.0/install.sh
+sh install.sh
+```
+
+Start T3 Code and make sure `t3` is on your PATH. Run `penguins` from a registered workspace.
 
 ## Run the Rust build
 
 With T3 Code running and its `t3` CLI on `PATH`, run `cargo run` from a registered workspace, or specify one with `cargo run -- --project /path/to/workspace`. Run `cargo install --path .` to use `penguins` from another directory. The project uses Rust 1.95 or later. Rustup selects the pinned toolchain in this checkout.
 
-The current build resumes threads, shows recent history, and lets you start, switch, and message threads. Enter sends and Alt+Enter inserts a new line. Type `/help` for commands.
+The TUI resumes threads, renders Markdown replies and tool activity directly into native terminal scrollback, and keeps a persistent Codex-style composer pinned at the bottom:
 
-Penguins streams replies from T3 Code v0.1.13 over a local WebSocket. In an interactive terminal the composer stays open, and the transcript adds complete lines and finished messages above the draft. Press Enter during a running turn to send a follow-up. Penguins shows `Queued in T3 Code.` when the server confirms it.
+- **Send & compose**: `Enter` sends a message (or queues a follow-up while a turn is running). `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` inserts a newline. `↑` / `↓` cycles through prompt history while preserving any unsent draft. `//` sends a literal leading slash.
+- **Popups & mentions**: Type `/` for command suggestions (`Enter` runs zero-argument commands immediately, `Tab` completes). Type `$` to search skills from T3 Code and local skill directories (`~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, and repo `.agents`/`.codex`/`.claude` folders) and insert `$skill`. Type `@` to fuzzy-search workspace files and insert `@path`. Press `Ctrl+P` to open command mode while keeping your draft.
+- **Overlays & navigation**: `Ctrl+T` (or `/threads` / `/resume`) opens a searchable thread switcher. `/skills` opens a searchable skill browser to insert `$skill`. `/project` opens the project picker (and opens automatically from an unfamiliar directory, with an action to register the current folder). `Ctrl+O` (or `/activity`) opens a full-screen scrollable tool & command activity inspector.
+- **Turn & session control**: Press `Esc` (or `/stop`) while a turn is running to interrupt it. `Ctrl+L` (or `/clear`) clears the display and redraws the header card. `Ctrl+C` clears non-empty input or quits on double press; `Ctrl+D` exits on an empty composer. Type `/help` for the full command list or `/status` for session details.
 
-Handle approvals and questions in T3 Code. If Penguins can't open a live connection before sending, it uses the host CLI to display the completed reply.
+Penguins streams replies and turn activity from T3 Code v0.1.13 over a local WebSocket. When a reply pauses for an approval or question, Penguins opens an inline decision/question card automatically when the composer is empty—or shows a banner above your draft so pressing `Enter` or `/requests` opens it without losing your text. Drafts stay with their threads when you switch and last until you exit Penguins. If Penguins can't open a live connection before sending, it uses the host CLI to display the completed reply.
+
+Closing Penguins leaves any active turn running in T3 Code; queued follow-ups held by `/stop` stay on hold until resumed in T3 Code.
 
 ## Terminal interface
 
-The following sections describe the target interface, including inline requests and `/stop`.
-
-- Use the terminal's normal scrollback for the transcript and show assistant replies as they arrive. Place a multiline composer beneath the conversation.
-- Use a small `penguins` wordmark, the terminal's default text and background colors, and one teal accent for focus and live status. Use text labels for status and input requests so they remain clear without color.
-- Keep the active project and thread visible in a compact status line. Summarize agent activity there and make the detailed activity available from one command. Show approvals, questions, and errors inline.
+- The terminal's normal scrollback holds the session header card (`🐧 Penguins`), user prompts (`›`), Markdown assistant replies (`•`), and completed tool/command/file-change activity cells.
+- While a turn runs, a dynamic bottom-pane bar shows a spinner, shimmering current activity, elapsed timer, and `esc to interrupt`, above a hairline-framed `›` composer and split contextual footer.
+- All color styling uses the terminal's palette with a cyan accent and amber request highlights, and degrades cleanly to plain text with `NO_COLOR`.
 
 ## Thread behavior
 
-- From a registered project folder, resume the project's most recent thread. Provide explicit actions to switch threads or start a new one. In a project with no threads, open an empty composer for the first message.
-- From an unfamiliar folder, open the registered project picker and offer an explicit action to add the current folder.
+- From a registered project folder, resume the project's most recent thread. Provide explicit actions to switch threads (`Ctrl+T`, `/threads`, `/resume`, `/thread <n>`) or start a new one (`/new`). In a project with no threads, open an empty composer for the first message.
+- From an unfamiliar folder, open the interactive project picker and offer an explicit action to add the current folder.
 - Enter sends a message to an idle thread or queues a follow-up during an active turn. Mark the follow-up as queued once T3 Code confirms receipt.
-- When T3 Code needs an approval or an answer, show the request inline and focus its response controls. Preserve any unsent draft and restore it after the request is resolved.
-- Closing Penguins leaves the turn running in T3 Code. Reopening the thread recovers its transcript and run status. Use `/stop` to interrupt a turn.
+- When T3 Code needs an approval or an answer, show the request inline and focus its response card. Preserve any unsent draft and restore it after the request is resolved.
+- Closing Penguins leaves the turn running in T3 Code. Reopening the thread in an interactive terminal recovers its transcript and run status and resumes live replies. Use `Esc` or `/stop` to interrupt a turn.
 
 ## Verification before release
 

@@ -1,0 +1,10 @@
+{
+  "name": "penguins-installer",
+  "compatibility_date": "2026-12-02",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    { "pattern": "penguins.penqguin.com", "custom_domain": true }
+  ],
+  "assets": { "directory": "./install" }
+}

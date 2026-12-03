@@ -1,7 +1,10 @@
-use crate::t3::{ReadSession, Result};
+use crate::requests::{Request, Requests, Response};
+use crate::skills::{Skill, merge_skills};
+use crate::t3::{Project, ReadSession, Result};
+use crate::{one_line, terminal_text};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -24,18 +27,60 @@ struct Runtime {
     origin: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityItem {
+    pub id: String,
+    pub run_id: String,
+    pub ordinal: i64,
+    pub status: String,
+    pub kind: ActivityKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivityKind {
+    Command {
+        command: String,
+        exit_code: Option<i64>,
+    },
+    FileChange {
+        verb: String,
+        paths: Vec<String>,
+    },
+    Reasoning {
+        text: String,
+    },
+    WebSearch {
+        query: String,
+    },
+    Tool {
+        name: String,
+    },
+    Subagent {
+        title: String,
+        progress: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LiveEvent {
+    AssistantText {
+        text: String,
+        fresh: bool,
+        finished: bool,
+    },
+    Activity {
+        item: ActivityItem,
+        is_active_run: bool,
+    },
+    Failure(String),
+}
+
 impl LiveConnection {
     pub fn open() -> Result<Self> {
-        let base_dir = std::env::var_os("T3CODE_HOME")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|path| path.join(".t3")))
-            .ok_or("Could not locate T3 Code's data directory.")?;
-        let runtime: Runtime = serde_json::from_slice(&std::fs::read(
-            base_dir.join("userdata/server-runtime.json"),
-        )?)?;
-        let endpoint: Uri = runtime.origin.parse()?;
-        loopback_address(&endpoint)?;
+        let endpoint = local_endpoint()?;
         let auth = ReadSession::issue()?;
         let socket = connect(&endpoint, &auth)?;
         Ok(Self {
@@ -46,19 +91,357 @@ impl LiveConnection {
         })
     }
 
+    pub fn respond(thread_id: &str, request_id: &str, response: Response) -> Result<()> {
+        let mut command = json!({
+            "type": "runtime-request.respond",
+            "threadId": thread_id,
+            "requestId": request_id,
+        });
+        match response {
+            Response::Decision(decision) => command["decision"] = json!(decision),
+            Response::Answers(answers) => command["answers"] = Value::Object(answers),
+        }
+        Self::dispatch(command)
+    }
+
+    pub fn stop(thread_id: &str, run_id: &str) -> Result<()> {
+        Self::dispatch(json!({
+            "type": "run.interrupt",
+            "threadId": thread_id,
+            "runId": run_id,
+            "holdQueue": true,
+        }))
+    }
+
+    fn dispatch(mut command: Value) -> Result<()> {
+        command["commandId"] = json!(crate::t3::command_id()?);
+        let endpoint = local_endpoint()?;
+        let auth = ReadSession::issue_for("orchestration:operate", "5m")?;
+        let mut socket = connect(&endpoint, &auth)?;
+        send(
+            &mut socket,
+            json!({
+                "_tag": "Request",
+                "id": "1",
+                "tag": "orchestration.dispatchCommand",
+                "payload": command,
+                "headers": [],
+            }),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let message = match socket.read() {
+                Err(Error::Io(error)) if is_timeout(&error) => continue,
+                result => result?,
+            };
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let decoded: Value = serde_json::from_str(&text)?;
+            for frame in frames(&decoded) {
+                if frame["requestId"] != "1" || frame["_tag"] != "Exit" {
+                    continue;
+                }
+                if frame["exit"]["_tag"] == "Success" {
+                    return Ok(());
+                }
+                let message = frame["exit"]["cause"]
+                    .as_array()
+                    .and_then(|cause| {
+                        cause
+                            .iter()
+                            .find_map(|item| item["error"]["message"].as_str())
+                    })
+                    .unwrap_or("T3 Code rejected the command.");
+                return Err(message.to_owned().into());
+            }
+        }
+        Err("T3 Code did not confirm the command. Check the thread before trying again.".into())
+    }
+
+    pub fn pending_requests(thread_id: &str) -> Result<Vec<Request>> {
+        let snapshot = Self::thread_snapshot(thread_id)?;
+        Ok(Requests::default().update(&snapshot).unwrap_or_default())
+    }
+
+    pub fn thread_activity(thread_id: &str) -> Result<Vec<ActivityItem>> {
+        let snapshot = Self::thread_snapshot(thread_id)?;
+        let mut items: Vec<ActivityItem> = snapshot["projection"]["turnItems"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(parse_activity_item)
+            .collect();
+        items.sort_by_key(|item| item.ordinal);
+        Ok(items)
+    }
+
+    fn thread_snapshot(thread_id: &str) -> Result<Value> {
+        let mut connection = Self::open()?;
+        let socket = connection.first_socket.as_mut().unwrap();
+        subscribe(socket, thread_id)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let message = match socket.read() {
+                Err(Error::Io(error)) if is_timeout(&error) => continue,
+                result => result?,
+            };
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let decoded: Value = serde_json::from_str(&text)?;
+            for frame in frames(&decoded) {
+                if frame["requestId"] != "1" {
+                    continue;
+                }
+                if frame["_tag"] == "Exit" {
+                    return Err("T3 Code ended the thread snapshot lookup.".into());
+                }
+                if let Some(items) = frame["values"].as_array() {
+                    send(socket, json!({"_tag":"Ack", "requestId":"1"}))?;
+                    if let Some(snapshot) = items.iter().find(|item| item["kind"] == "snapshot") {
+                        return Ok(snapshot.clone());
+                    }
+                }
+            }
+        }
+        Err("Timed out reading thread snapshot from T3 Code.".into())
+    }
+
+    pub fn list_projects() -> Result<Vec<Project>> {
+        let mut connection = Self::open()?;
+        let socket = connection.first_socket.as_mut().unwrap();
+        send(
+            socket,
+            json!({
+                "_tag": "Request",
+                "id": "1",
+                "tag": "orchestration.subscribeShell",
+                "payload": {},
+                "headers": [],
+            }),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let message = match socket.read() {
+                Err(Error::Io(error)) if is_timeout(&error) => continue,
+                result => result?,
+            };
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let decoded: Value = serde_json::from_str(&text)?;
+            for frame in frames(&decoded) {
+                if frame["requestId"] != "1" {
+                    continue;
+                }
+                if frame["_tag"] == "Exit" {
+                    return Err("T3 Code ended the project lookup.".into());
+                }
+                if let Some(items) = frame["values"].as_array() {
+                    send(socket, json!({"_tag":"Ack", "requestId":"1"}))?;
+                    let mut by_id: BTreeMap<String, Project> = BTreeMap::new();
+                    for item in items.iter().filter(|item| item["kind"] == "snapshot") {
+                        let projects_val = &item["snapshot"]["projects"];
+                        if let Ok(projects) =
+                            serde_json::from_value::<Vec<Project>>(projects_val.clone())
+                        {
+                            for project in projects {
+                                if project.archived_at.is_none() {
+                                    by_id.insert(project.id.clone(), project);
+                                }
+                            }
+                        }
+                    }
+                    if !by_id.is_empty()
+                        || items.iter().any(|item| {
+                            item["kind"] == "snapshot" && item["snapshot"]["projects"].is_array()
+                        })
+                    {
+                        let mut projects: Vec<Project> = by_id.into_values().collect();
+                        projects.sort_by(|a, b| a.title.cmp(&b.title));
+                        return Ok(projects);
+                    }
+                }
+            }
+        }
+        Err("Timed out listing T3 Code projects.".into())
+    }
+
+    pub fn list_skills(
+        project_root: &str,
+        provider_instance_id: Option<&str>,
+    ) -> Result<Vec<Skill>> {
+        let mut connection = Self::open()?;
+        let socket = connection.first_socket.as_mut().unwrap();
+        send(
+            socket,
+            json!({
+                "_tag": "Request",
+                "id": "1",
+                "tag": "server.getConfig",
+                "payload": {},
+                "headers": [],
+            }),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let message = match socket.read() {
+                Err(Error::Io(error)) if is_timeout(&error) => continue,
+                result => result?,
+            };
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let decoded: Value = serde_json::from_str(&text)?;
+            for frame in frames(&decoded) {
+                if frame["requestId"] != "1" || frame["_tag"] != "Exit" {
+                    continue;
+                }
+                if frame["exit"]["_tag"] == "Success" {
+                    return Ok(extract_server_skills(
+                        &frame["exit"]["value"],
+                        project_root,
+                        provider_instance_id,
+                    ));
+                }
+                return Err("T3 Code rejected server.getConfig.".into());
+            }
+        }
+        Err("Timed out reading skills from T3 Code.".into())
+    }
+}
+
+pub fn extract_server_skills(
+    config: &Value,
+    project_root: &str,
+    provider_instance_id: Option<&str>,
+) -> Vec<Skill> {
+    let Some(providers) = config["providers"].as_array() else {
+        return Vec::new();
+    };
+    let mut collected = Vec::new();
+    if let Some(target_id) = provider_instance_id
+        && let Some(provider) = providers.iter().find(|p| {
+            p["instanceId"].as_str() == Some(target_id) || p["provider"].as_str() == Some(target_id)
+        })
+    {
+        collect_provider_skills(provider, project_root, &mut collected);
+    }
+    if collected.is_empty() {
+        for provider in providers {
+            collect_provider_skills(provider, project_root, &mut collected);
+        }
+    }
+    merge_skills(collected)
+}
+
+fn collect_provider_skills(provider: &Value, project_root: &str, out: &mut Vec<Skill>) {
+    if let Some(snapshots) = provider["workspaceSnapshots"].as_array() {
+        for snap in snapshots {
+            if snap["cwd"].as_str() == Some(project_root)
+                && let Some(skills) = snap["skills"].as_array()
+            {
+                for item in skills {
+                    if let Some(skill) = parse_server_skill(item, "repo") {
+                        out.push(skill);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(skills) = provider["skills"].as_array() {
+        for item in skills {
+            if let Some(skill) = parse_server_skill(item, "user") {
+                out.push(skill);
+            }
+        }
+    }
+}
+
+fn parse_server_skill(value: &Value, default_scope: &str) -> Option<Skill> {
+    if value["enabled"].as_bool() == Some(false) || value["userInvocable"].as_bool() == Some(false)
+    {
+        return None;
+    }
+    let name = value["name"]
+        .as_str()
+        .map(one_line)
+        .filter(|s| !s.is_empty())?;
+    let description = value["shortDescription"]
+        .as_str()
+        .or_else(|| value["description"].as_str())
+        .map(one_line)
+        .unwrap_or_default();
+    let scope = value["scope"]
+        .as_str()
+        .map(one_line)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_scope.to_owned());
+    let path = value["path"].as_str().unwrap_or("").to_owned();
+    Some(Skill {
+        name,
+        description,
+        scope,
+        path,
+    })
+}
+
+fn local_endpoint() -> Result<Uri> {
+    let base_dir = std::env::var_os("T3CODE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|path| path.join(".t3")))
+        .ok_or("Could not locate T3 Code's data directory.")?;
+    let runtime: Runtime = serde_json::from_slice(&std::fs::read(
+        base_dir.join("userdata/server-runtime.json"),
+    )?)?;
+    let endpoint: Uri = runtime.origin.parse()?;
+    loopback_address(&endpoint)?;
+    Ok(endpoint)
+}
+
+impl LiveConnection {
     pub fn wait(&mut self, thread_id: &str, run_id: &str) -> Result<String> {
         let mut output = io::stdout().lock();
-        self.follow(
-            thread_id,
-            run_id,
-            &AtomicBool::new(false),
-            |status| Ok(status == "waiting"),
-            |text, _| {
-                output.write_all(text.as_bytes())?;
-                output.flush()
-            },
-        )?
-        .ok_or_else(|| "Live replies stopped.".into())
+        let mut wrote_text = false;
+        let status = self
+            .follow(
+                thread_id,
+                run_id,
+                &AtomicBool::new(false),
+                |status| Ok(status == "waiting"),
+                |event| {
+                    match event {
+                        LiveEvent::AssistantText {
+                            text,
+                            fresh,
+                            finished,
+                        } => {
+                            if fresh && wrote_text {
+                                output.write_all(b"\n")?;
+                            }
+                            if !text.is_empty() {
+                                output.write_all(text.as_bytes())?;
+                                wrote_text = true;
+                            }
+                            if finished && wrote_text {
+                                output.write_all(b"\n")?;
+                            }
+                            output.flush()?;
+                        }
+                        LiveEvent::Failure(message) => {
+                            writeln!(output, "\nerror\n{}", terminal_text(&message))?;
+                            output.flush()?;
+                        }
+                        LiveEvent::Activity { .. } => {}
+                    }
+                    Ok(())
+                },
+                |_| Ok(()),
+            )?
+            .ok_or("Live replies stopped.")?;
+        Ok(status)
     }
 
     pub fn follow(
@@ -67,41 +450,57 @@ impl LiveConnection {
         run_id: &str,
         cancelled: &AtomicBool,
         mut pause: impl FnMut(&str) -> Result<bool>,
-        output: impl FnMut(&str, bool) -> io::Result<()>,
+        mut output: impl FnMut(LiveEvent) -> io::Result<()>,
+        mut requests: impl FnMut(Vec<Request>) -> io::Result<()>,
     ) -> Result<Option<String>> {
-        let mut turn = Reply::new(run_id, output);
+        let mut turn = Reply::new(run_id, &mut output);
         let mut socket = match self.first_socket.take() {
             Some(socket) => socket,
             None => self.connect()?,
         };
-        let result =
-            read_turn(&mut socket, thread_id, &mut turn, cancelled, &mut pause).or_else(|error| {
-                if !error.downcast_ref::<Error>().is_some_and(|error| {
-                    matches!(
-                        error,
-                        Error::Io(_)
-                            | Error::ConnectionClosed
-                            | Error::AlreadyClosed
-                            | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)
-                    )
-                }) {
-                    return Err(error);
-                }
-                // The fresh snapshot includes anything sent while the socket was down.
-                // Reply retains the printed prefixes and suppresses replayed text.
-                if cancelled.load(Ordering::Relaxed) {
-                    return Ok(None);
-                }
-                let mut socket = self.connect()?;
-                read_turn(&mut socket, thread_id, &mut turn, cancelled, &mut pause)
-            });
+        let result = read_turn(
+            &mut socket,
+            thread_id,
+            &mut turn,
+            cancelled,
+            &mut pause,
+            &mut requests,
+        )
+        .or_else(|error| {
+            if !error.downcast_ref::<Error>().is_some_and(|error| {
+                matches!(
+                    error,
+                    Error::Io(_)
+                        | Error::ConnectionClosed
+                        | Error::AlreadyClosed
+                        | Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)
+                )
+            }) {
+                return Err(error);
+            }
+            // The fresh snapshot includes anything sent while the socket was down.
+            // Reply retains the printed prefixes and suppresses replayed text.
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let mut socket = self.connect()?;
+            read_turn(
+                &mut socket,
+                thread_id,
+                &mut turn,
+                cancelled,
+                &mut pause,
+                &mut requests,
+            )
+        });
         turn.finish()?;
+        let failure = turn.failure;
         if result
             .as_ref()
             .is_ok_and(|status| matches!(status.as_deref(), Some(status) if status != "completed" && status != "waiting"))
-            && let Some(error) = &turn.failure
+            && let Some(error) = failure
         {
-            (turn.output)(&format!("\nerror\n{}\n", crate::terminal_text(error)), true)?;
+            output(LiveEvent::Failure(error))?;
         }
         result
     }
@@ -154,26 +553,19 @@ fn connect(origin: &Uri, auth: &ReadSession) -> Result<WebSocket<TcpStream>> {
     Ok(socket)
 }
 
-fn read_turn(
+fn read_turn<W: FnMut(LiveEvent) -> io::Result<()>>(
     socket: &mut WebSocket<TcpStream>,
     thread_id: &str,
-    turn: &mut Reply<'_, impl FnMut(&str, bool) -> io::Result<()>>,
+    turn: &mut Reply<'_, W>,
     cancelled: &AtomicBool,
     pause: &mut impl FnMut(&str) -> Result<bool>,
+    requests: &mut impl FnMut(Vec<Request>) -> io::Result<()>,
 ) -> Result<Option<String>> {
-    send(
-        socket,
-        json!({
-            "_tag": "Request",
-            "id": "1",
-            "tag": "orchestration.subscribeThread",
-            "payload": { "threadId": thread_id, "acceptBoundedSnapshot": true },
-            "headers": [],
-        }),
-    )?;
+    subscribe(socket, thread_id)?;
 
     let mut last_frame = Instant::now();
     let mut ping_outstanding = false;
+    let mut pending = Requests::default();
     while !cancelled.load(Ordering::Relaxed) {
         let frame = match socket.read() {
             Ok(Message::Close(_)) => return Err(Error::ConnectionClosed.into()),
@@ -182,12 +574,7 @@ fn read_turn(
                 ping_outstanding = false;
                 frame
             }
-            Err(Error::Io(error))
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                ) =>
-            {
+            Err(Error::Io(error)) if is_timeout(&error) => {
                 if last_frame.elapsed() >= Duration::from_secs(30) {
                     return Err(Error::Io(error).into());
                 }
@@ -201,11 +588,8 @@ fn read_turn(
         };
         let Message::Text(text) = frame else { continue };
         let decoded: Value = serde_json::from_str(&text)?;
-        let frames = decoded
-            .as_array()
-            .map_or(std::slice::from_ref(&decoded), Vec::as_slice);
         let mut status = None;
-        for frame in frames {
+        for frame in frames(&decoded) {
             if frame["requestId"] != "1" {
                 continue;
             }
@@ -217,6 +601,9 @@ fn read_turn(
                         .ok_or("Invalid T3 Code stream chunk.")?;
                     for item in items {
                         status = turn.update(item)?.or(status);
+                        if let Some(current) = pending.update(item) {
+                            requests(current)?;
+                        }
                     }
                 }
                 Some("Exit") => return Err("T3 Code ended the live subscription.".into()),
@@ -236,8 +623,156 @@ fn read_turn(
     Ok(None)
 }
 
+fn subscribe(socket: &mut WebSocket<TcpStream>, thread_id: &str) -> Result<()> {
+    send(
+        socket,
+        json!({
+            "_tag": "Request",
+            "id": "1",
+            "tag": "orchestration.subscribeThread",
+            "payload": { "threadId": thread_id, "acceptBoundedSnapshot": true },
+            "headers": [],
+        }),
+    )
+}
+
+fn frames(decoded: &Value) -> &[Value] {
+    decoded
+        .as_array()
+        .map_or(std::slice::from_ref(decoded), Vec::as_slice)
+}
+
+fn is_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
 fn send(socket: &mut WebSocket<TcpStream>, value: Value) -> Result<()> {
     Ok(socket.send(Message::Text(value.to_string().into()))?)
+}
+
+pub fn parse_activity_item(item: &Value) -> Option<ActivityItem> {
+    let kind_str = item["type"].as_str()?;
+    let id = item["id"].as_str().unwrap_or("").to_owned();
+    let run_id = item["runId"].as_str().unwrap_or("").to_owned();
+    let ordinal = item["ordinal"].as_i64().unwrap_or(0);
+    let status = item["status"].as_str().unwrap_or("completed").to_owned();
+
+    let kind = match kind_str {
+        "command_execution" => {
+            if id.contains("workspace-preparation") {
+                return None;
+            }
+            let raw = item["input"].as_str()?;
+            let command = clean_shell_command(raw);
+            if command.is_empty() {
+                return None;
+            }
+            ActivityKind::Command {
+                command,
+                exit_code: item["exitCode"].as_i64(),
+            }
+        }
+        "file_change" => {
+            let changes = item["changes"].as_array();
+            let op = changes
+                .and_then(|arr| arr.first())
+                .and_then(|c| c["operation"].as_str())
+                .unwrap_or("update");
+            let verb = match op {
+                "create" | "add" => "Created",
+                "delete" | "remove" => "Deleted",
+                _ => "Edited",
+            }
+            .to_owned();
+            let mut paths: Vec<String> = changes
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["path"].as_str().map(terminal_text))
+                .filter(|p| !p.is_empty())
+                .collect();
+            if paths.is_empty()
+                && let Some(file_name) = item["fileName"].as_str()
+                && !file_name.is_empty()
+            {
+                paths.push(terminal_text(file_name));
+            }
+            if paths.is_empty() {
+                return None;
+            }
+            ActivityKind::FileChange { verb, paths }
+        }
+        "reasoning" => {
+            let text = item["text"].as_str().map(one_line).unwrap_or_default();
+            let text = text.trim_matches('*').trim().to_owned();
+            if text.is_empty() {
+                return None;
+            }
+            ActivityKind::Reasoning { text }
+        }
+        "web_search" => {
+            let query = item["patterns"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .map(one_line)
+                .unwrap_or_else(|| "web".to_owned());
+            ActivityKind::WebSearch { query }
+        }
+        "dynamic_tool" => {
+            let name = item["toolName"].as_str().map(one_line)?;
+            ActivityKind::Tool { name }
+        }
+        "subagent" => {
+            let title = item["title"]
+                .as_str()
+                .map(one_line)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "subagent".to_owned());
+            let progress = item["progress"]
+                .as_str()
+                .map(one_line)
+                .filter(|s| !s.is_empty());
+            ActivityKind::Subagent { title, progress }
+        }
+        "error" => {
+            let message = item["failure"]["message"]
+                .as_str()
+                .map(terminal_text)
+                .filter(|s| !s.is_empty())?;
+            ActivityKind::Error { message }
+        }
+        _ => return None,
+    };
+
+    Some(ActivityItem {
+        id,
+        run_id,
+        ordinal,
+        status,
+        kind,
+    })
+}
+
+fn clean_shell_command(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("/bin/zsh -lc ")
+        .or_else(|| trimmed.strip_prefix("/bin/bash -lc "))
+        .or_else(|| trimmed.strip_prefix("/bin/sh -c "))
+        .unwrap_or(trimmed)
+        .trim();
+    let unquoted =
+        if (stripped.starts_with('\'') && stripped.ends_with('\'') && stripped.len() >= 2)
+            || (stripped.starts_with('"') && stripped.ends_with('"') && stripped.len() >= 2)
+        {
+            &stripped[1..stripped.len() - 1]
+        } else {
+            stripped
+        };
+    one_line(unquoted)
 }
 
 struct Reply<'a, W> {
@@ -248,7 +783,7 @@ struct Reply<'a, W> {
     failure: Option<String>,
 }
 
-impl<'a, W: FnMut(&str, bool) -> io::Result<()>> Reply<'a, W> {
+impl<'a, W: FnMut(LiveEvent) -> io::Result<()>> Reply<'a, W> {
     fn new(run_id: &'a str, output: W) -> Self {
         Self {
             run_id,
@@ -270,7 +805,7 @@ impl<'a, W: FnMut(&str, bool) -> io::Result<()>> Reply<'a, W> {
                 }
                 if let Some(items) = projection["turnItems"].as_array() {
                     for item in items {
-                        self.record_failure(item);
+                        self.record_turn_item(item)?;
                     }
                 }
                 projection["runs"]
@@ -286,7 +821,7 @@ impl<'a, W: FnMut(&str, bool) -> io::Result<()>> Reply<'a, W> {
                         None
                     }
                     Some("turn-item.updated") => {
-                        self.record_failure(payload);
+                        self.record_turn_item(payload)?;
                         None
                     }
                     Some("run.created" | "run.updated") if payload["id"] == self.run_id => {
@@ -302,13 +837,21 @@ impl<'a, W: FnMut(&str, bool) -> io::Result<()>> Reply<'a, W> {
             .map(str::to_owned))
     }
 
-    fn record_failure(&mut self, item: &Value) {
+    fn record_turn_item(&mut self, item: &Value) -> io::Result<()> {
         if item["type"] == "error"
             && item["runId"] == self.run_id
             && let Some(message) = item["failure"]["message"].as_str()
         {
             self.failure = Some(message.to_owned());
         }
+        if let Some(activity) = parse_activity_item(item) {
+            let is_active_run = activity.run_id == self.run_id;
+            (self.output)(LiveEvent::Activity {
+                item: activity,
+                is_active_run,
+            })?;
+        }
+        Ok(())
     }
 
     fn message(&mut self, message: &Value) -> io::Result<()> {
@@ -318,28 +861,37 @@ impl<'a, W: FnMut(&str, bool) -> io::Result<()>> Reply<'a, W> {
         let (Some(id), Some(text)) = (message["id"].as_str(), message["text"].as_str()) else {
             return Ok(());
         };
-        let text = crate::terminal_text(text);
+        let text = terminal_text(text);
         let previous = self.printed.entry(id.to_owned()).or_default();
         let tail = text.strip_prefix(previous.as_str());
-        let fresh_line = self.open_message.as_deref() != Some(id) || tail.is_none();
+        let fresh = self.open_message.as_deref() != Some(id) || tail.is_none();
         let addition = tail.unwrap_or(&text);
+        let finished = message["streaming"] == false;
         if !addition.is_empty() {
-            if fresh_line {
-                (self.output)("\n\nassistant\n", false)?;
-                self.open_message = Some(id.to_owned());
-            }
-            (self.output)(addition, false)?;
-        }
-        if message["streaming"] == false && self.open_message.as_deref() == Some(id) {
-            (self.output)("", true)?;
+            self.open_message = Some(id.to_owned());
+            (self.output)(LiveEvent::AssistantText {
+                text: addition.to_owned(),
+                fresh,
+                finished,
+            })?;
+        } else if finished && self.open_message.as_deref() == Some(id) {
+            (self.output)(LiveEvent::AssistantText {
+                text: String::new(),
+                fresh: false,
+                finished: true,
+            })?;
         }
         *previous = text;
         Ok(())
     }
 
     fn finish(&mut self) -> io::Result<()> {
-        if self.open_message.is_some() {
-            (self.output)("\n\n", true)?;
+        if self.open_message.take().is_some() {
+            (self.output)(LiveEvent::AssistantText {
+                text: String::new(),
+                fresh: false,
+                finished: true,
+            })?;
         }
         Ok(())
     }
@@ -351,9 +903,24 @@ mod tests {
 
     #[test]
     fn live_reply_appends_changes_and_ignores_replayed_text() {
-        let mut output = Vec::new();
-        let mut reply = Reply::new("current", |text: &str, _| {
-            output.extend_from_slice(text.as_bytes());
+        let mut combined = String::new();
+        let mut fresh_count = 0;
+        let mut finished_count = 0;
+        let mut reply = Reply::new("current", |event| {
+            if let LiveEvent::AssistantText {
+                text,
+                fresh,
+                finished,
+            } = event
+            {
+                if fresh {
+                    fresh_count += 1;
+                }
+                if finished {
+                    finished_count += 1;
+                }
+                combined.push_str(&text);
+            }
             Ok(())
         });
         let message = |run: &str, text: &str| json!({"id":"msg", "role":"assistant", "runId":run, "text":text});
@@ -374,6 +941,129 @@ mod tests {
             .update(&event(message("current", "Hello again\u{001b}")))
             .unwrap();
         reply.finish().unwrap();
-        assert_eq!(output, b"\n\nassistant\nHello again\n\n");
+        assert_eq!(combined, "Hello again");
+        assert_eq!(fresh_count, 1);
+        assert_eq!(finished_count, 1);
+    }
+
+    #[test]
+    fn parses_command_file_change_reasoning_and_tool_turn_items() {
+        let cmd = parse_activity_item(&json!({
+            "id": "cmd-1",
+            "runId": "r1",
+            "ordinal": 10,
+            "status": "completed",
+            "type": "command_execution",
+            "input": "/bin/zsh -lc 'cargo test --locked'",
+            "exitCode": 0
+        }))
+        .unwrap();
+        assert_eq!(
+            cmd.kind,
+            ActivityKind::Command {
+                command: "cargo test --locked".into(),
+                exit_code: Some(0)
+            }
+        );
+
+        let prep = parse_activity_item(&json!({
+            "id": "turn-item:provider:codex:native-item:workspace-preparation%3Ar1",
+            "runId": "r1",
+            "ordinal": 1,
+            "status": "completed",
+            "type": "command_execution",
+            "input": "git status"
+        }));
+        assert!(prep.is_none());
+
+        let edit = parse_activity_item(&json!({
+            "id": "fc-1",
+            "runId": "r1",
+            "ordinal": 20,
+            "status": "completed",
+            "type": "file_change",
+            "fileName": "/tmp/a.rs",
+            "changes": [{"operation": "update", "path": "/tmp/a.rs"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            edit.kind,
+            ActivityKind::FileChange {
+                verb: "Edited".into(),
+                paths: vec!["/tmp/a.rs".into()]
+            }
+        );
+
+        let reasoning = parse_activity_item(&json!({
+            "id": "rs-1",
+            "runId": "r1",
+            "ordinal": 30,
+            "status": "completed",
+            "type": "reasoning",
+            "text": "**Inspecting TUI layout**"
+        }))
+        .unwrap();
+        assert_eq!(
+            reasoning.kind,
+            ActivityKind::Reasoning {
+                text: "Inspecting TUI layout".into()
+            }
+        );
+
+        let tool = parse_activity_item(&json!({
+            "id": "dt-1",
+            "runId": "r1",
+            "ordinal": 40,
+            "status": "completed",
+            "type": "dynamic_tool",
+            "toolName": "read_file"
+        }))
+        .unwrap();
+        assert_eq!(
+            tool.kind,
+            ActivityKind::Tool {
+                name: "read_file".into()
+            }
+        );
+    }
+
+    #[test]
+    fn extracts_enabled_user_invocable_skills_with_provider_fallback() {
+        let cfg = json!({
+            "providers": [
+                {
+                    "provider": "codex",
+                    "skills": [
+                        {"name": "plan", "description": "Plan work", "scope": "user", "enabled": true, "path": "/u/plan/SKILL.md"},
+                        {"name": "disabled-skill", "description": "Off", "enabled": false, "path": "/u/off/SKILL.md"},
+                        {"name": "agent-only", "description": "Hidden", "enabled": true, "userInvocable": false, "path": "/u/hidden/SKILL.md"}
+                    ],
+                    "workspaceSnapshots": [
+                        {
+                            "cwd": "/repo",
+                            "skills": [
+                                {"name": "plan", "shortDescription": "Repo plan", "scope": "repo", "enabled": true, "path": "/repo/.agents/skills/plan/SKILL.md"}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "provider": "antigravity",
+                    "skills": [],
+                    "workspaceSnapshots": []
+                }
+            ]
+        });
+
+        let codex_skills = extract_server_skills(&cfg, "/repo", Some("codex"));
+        assert_eq!(codex_skills.len(), 1);
+        assert_eq!(codex_skills[0].name, "plan");
+        assert_eq!(codex_skills[0].description, "Repo plan");
+        assert_eq!(codex_skills[0].scope, "repo");
+
+        // When matched provider has 0 skills, falls back across providers
+        let fallback_skills = extract_server_skills(&cfg, "/repo", Some("antigravity"));
+        assert_eq!(fallback_skills.len(), 1);
+        assert_eq!(fallback_skills[0].name, "plan");
     }
 }
