@@ -1,11 +1,48 @@
-use crate::ui::Output;
+//! Pending approval & user-input request decoding and ADR-0003 recheck state machine.
+//!
+//! # Contract (ADR-0003)
+//! Penguins must check a fresh T3 Code snapshot before dispatching any approval or question
+//! answer so requests resolved elsewhere are never double-dispatched, and unconfirmed
+//! transport failures require a fresh snapshot check before explicit retry.
+
+mod pending;
+
+pub use pending::{PendingRequests, RequestTrigger, ResponseOutcome, Selection};
+
 use crate::{one_line, terminal_text};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::fmt;
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+/// Dispatch failure classification for T3 Code command mutations (ADR-0003).
+///
+/// Distinguishes pre-send errors, definitive server rejections, and ambiguous
+/// transport/interruption failures whose delivery must be rechecked against a
+/// fresh snapshot before retrying.
+#[derive(Debug)]
+pub enum DispatchError {
+    BeforeSend(Box<dyn std::error::Error>),
+    Rejected(String),
+    Unconfirmed(Box<dyn std::error::Error>),
+}
+
+impl fmt::Display for DispatchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BeforeSend(error) => error.fmt(formatter),
+            Self::Rejected(message) => formatter.write_str(message),
+            Self::Unconfirmed(error) => write!(
+                formatter,
+                "T3 Code did not confirm the command. Check the thread before trying again. {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     ApprovalRequest {
@@ -24,26 +61,20 @@ pub enum Request {
     },
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Response {
     Decision(String),
     Answers(Map<String, Value>),
 }
 
-pub enum Input<T> {
-    Answer(T),
-    Back,
-    Stop,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Decision {
-    pub(crate) decision: String,
-    pub(crate) label: String,
-    pub(crate) warning: Option<String>,
+    pub decision: String,
+    pub label: String,
+    pub warning: Option<String>,
 }
 
-pub(crate) fn default_decisions() -> Vec<Decision> {
+pub fn default_decisions() -> Vec<Decision> {
     vec![
         Decision {
             decision: "accept".into(),
@@ -58,25 +89,25 @@ pub(crate) fn default_decisions() -> Vec<Decision> {
     ]
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Question {
-    pub(crate) id: String,
-    pub(crate) header: String,
-    pub(crate) question: String,
-    pub(crate) options: Vec<Choice>,
-    pub(crate) initial_answer: Option<String>,
+    pub id: String,
+    pub header: String,
+    pub question: String,
+    pub options: Vec<Choice>,
+    pub initial_answer: Option<String>,
     #[serde(default)]
-    pub(crate) multi_select: bool,
-    pub(crate) allow_custom_answer: Option<bool>,
-    pub(crate) required: Option<bool>,
+    pub multi_select: bool,
+    pub allow_custom_answer: Option<bool>,
+    pub required: Option<bool>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Choice {
-    pub(crate) label: String,
-    pub(crate) description: String,
-    pub(crate) value: Option<String>,
+    pub label: String,
+    pub description: String,
+    pub value: Option<String>,
 }
 
 #[derive(Default)]
@@ -85,7 +116,53 @@ pub struct Requests {
     items: BTreeMap<String, Request>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct RequestSnapshot {
+    pub requests: Vec<Request>,
+    pub states: BTreeMap<String, RequestState>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestState {
+    Ready,
+    Unavailable,
+    Resolved,
+}
+
+impl RequestSnapshot {
+    pub fn state(&self, id: &str) -> RequestState {
+        self.states
+            .get(id)
+            .copied()
+            .unwrap_or(RequestState::Resolved)
+    }
+}
+
 impl Requests {
+    pub fn snapshot(frame: &Value) -> crate::t3::Result<RequestSnapshot> {
+        let projection = &frame["projection"];
+        let runtime_requests = projection["runtimeRequests"]
+            .as_array()
+            .ok_or("T3 Code's snapshot omitted runtime request state.")?;
+        let mut states = BTreeMap::new();
+        for request in runtime_requests {
+            let id = request["id"]
+                .as_str()
+                .ok_or("T3 Code returned a request without an ID.")?;
+            let state = match request["status"].as_str() {
+                Some("pending") if request_accepts_response(request) => RequestState::Ready,
+                Some("pending") => RequestState::Unavailable,
+                Some(_) => RequestState::Resolved,
+                None => return Err("T3 Code returned a request without a status.".into()),
+            };
+            states.insert(id.to_owned(), state);
+        }
+        let requests = Self::default()
+            .update(frame)
+            .ok_or("T3 Code did not return a request snapshot.")?;
+        Ok(RequestSnapshot { requests, states })
+    }
+
     pub fn update(&mut self, frame: &Value) -> Option<Vec<Request>> {
         match frame["kind"].as_str() {
             Some("snapshot") => {
@@ -128,11 +205,7 @@ impl Requests {
 
     fn set_state(&mut self, state: &Value) {
         if let Some(id) = state["id"].as_str() {
-            let available = state["status"] == "pending"
-                && matches!(
-                    state["responseCapability"]["type"].as_str(),
-                    Some("live" | "message")
-                );
+            let available = state["status"] == "pending" && request_accepts_response(state);
             if available {
                 self.pending.insert(id.to_owned());
             } else {
@@ -153,6 +226,13 @@ impl Requests {
         }
         true
     }
+}
+
+fn request_accepts_response(state: &Value) -> bool {
+    matches!(
+        state["responseCapability"]["type"].as_str(),
+        Some("live" | "message")
+    )
 }
 
 impl Request {
@@ -187,77 +267,6 @@ impl Request {
             }
         }
     }
-
-    pub fn response_plain(
-        &self,
-        output: &Output,
-        status: impl Fn() -> String,
-    ) -> crate::t3::Result<Input<Response>> {
-        match self {
-            Self::ApprovalRequest { options, .. } => {
-                let defaults = default_decisions();
-                let options = options.as_deref().unwrap_or(&defaults);
-                for (index, choice) in options.iter().enumerate() {
-                    output.line(format_args!("{}. {}", index + 1, one_line(&choice.label)));
-                    if let Some(warning) = &choice.warning {
-                        output.line(terminal_text(warning));
-                    }
-                }
-                loop {
-                    let input = match readline("Approval (number or /back)", "", &status)? {
-                        Input::Answer(input) => input,
-                        Input::Back => return Ok(Input::Back),
-                        Input::Stop => return Ok(Input::Stop),
-                    };
-                    if let Some(option) = select_option(input.trim(), options) {
-                        return Ok(Input::Answer(Response::Decision(option.decision.clone())));
-                    }
-                    output.line("Choose one of the listed numbers.");
-                }
-            }
-            Self::UserInputRequest { questions, .. } => {
-                let mut answers = Map::new();
-                for question in questions {
-                    let answer = match question.read_plain(output, &status)? {
-                        Input::Answer(answer) => answer,
-                        Input::Back => return Ok(Input::Back),
-                        Input::Stop => return Ok(Input::Stop),
-                    };
-                    answers.insert(question.id.clone(), answer);
-                }
-                Ok(Input::Answer(Response::Answers(answers)))
-            }
-        }
-    }
-}
-
-fn readline(
-    label: &str,
-    initial: &str,
-    status: &impl Fn() -> String,
-) -> crate::t3::Result<Input<String>> {
-    println!("{}", status());
-    if initial.is_empty() {
-        print!("{label} › ");
-    } else {
-        print!("{label} [{initial}] › ");
-    }
-    io::stdout().flush()?;
-    let mut line = String::new();
-    if io::stdin().read_line(&mut line)? == 0 {
-        return Ok(Input::Back);
-    }
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let value = if trimmed.is_empty() && !initial.is_empty() {
-        initial.to_owned()
-    } else {
-        trimmed.to_owned()
-    };
-    match value.trim() {
-        "/back" => Ok(Input::Back),
-        "/stop" => Ok(Input::Stop),
-        _ => Ok(Input::Answer(value)),
-    }
 }
 
 fn select_option<'a, T>(input: &str, options: &'a [T]) -> Option<&'a T> {
@@ -266,46 +275,8 @@ fn select_option<'a, T>(input: &str, options: &'a [T]) -> Option<&'a T> {
 }
 
 impl Question {
-    fn read_plain(
-        &self,
-        output: &Output,
-        status: &impl Fn() -> String,
-    ) -> crate::t3::Result<Input<Value>> {
-        output.line(format_args!(
-            "{}\n{}",
-            one_line(&self.header),
-            terminal_text(&self.question)
-        ));
-        for (index, choice) in self.options.iter().enumerate() {
-            output.line(format_args!(
-                "#{}  {} · {}",
-                index + 1,
-                one_line(&choice.label),
-                one_line(&choice.description)
-            ));
-        }
-        let label = if self.options.is_empty() {
-            "Answer (or /back)"
-        } else if self.multi_select {
-            "Answer (#1 #2 or /back)"
-        } else {
-            "Answer (#number or /back)"
-        };
-        let initial = terminal_text(self.initial_answer.as_deref().unwrap_or(""));
-        loop {
-            let input = match readline(label, &initial, status)? {
-                Input::Answer(input) => input,
-                Input::Back => return Ok(Input::Back),
-                Input::Stop => return Ok(Input::Stop),
-            };
-            if let Some(answer) = self.answer(&input) {
-                return Ok(Input::Answer(answer));
-            }
-            output.line("Enter an answer or choose from the listed options.");
-        }
-    }
-
-    pub(crate) fn answer(&self, input: &str) -> Option<Value> {
+    /// Parses a free-form or `#index` answer string against this question's constraints.
+    pub fn answer(&self, input: &str) -> Option<Value> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return match (self.multi_select, self.required, self.options.is_empty()) {
@@ -334,35 +305,5 @@ impl Question {
             return (choices.len() == 1).then(|| json!(choices[0]));
         }
         (self.allow_custom_answer != Some(false)).then(|| json!(input))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_request_needs_both_details_and_a_pending_runtime_state() {
-        let mut requests = Requests::default();
-        let event =
-            |kind, payload| json!({"kind":"event", "event":{"type":kind, "payload":payload}});
-        let state = |status| {
-            event(
-                "runtime-request.updated",
-                json!({
-                    "id":"req", "status":status, "responseCapability":{"type":"live"}
-                }),
-            )
-        };
-        let item = event(
-            "turn-item.updated",
-            json!({
-                "type":"approval_request", "requestId":"req", "requestKind":"command", "prompt":"Check",
-            }),
-        );
-        assert!(requests.update(&item).unwrap().is_empty());
-        assert_eq!(requests.update(&state("pending")).unwrap()[0].id(), "req");
-        assert!(requests.update(&state("resolved")).unwrap().is_empty());
-        assert!(requests.update(&item).unwrap().is_empty());
     }
 }

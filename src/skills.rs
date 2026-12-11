@@ -1,4 +1,8 @@
-use crate::live::LiveConnection;
+//! Skill discovery, YAML frontmatter parsing, scope-precedence merging, and fuzzy matching.
+//!
+//! Skills are loaded from local workspace/user directories (`repo` > `user` > `system`) and can
+//! be combined with server-reported skills supplied by an [`crate::env::Environment`].
+
 use crate::one_line;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -25,6 +29,15 @@ impl SkillIndex {
             provider_id,
             skills: Vec::new(),
             loaded: false,
+        }
+    }
+
+    pub fn from_skills(skills: Vec<Skill>) -> Self {
+        Self {
+            project_root: String::new(),
+            provider_id: None,
+            skills,
+            loaded: true,
         }
     }
 
@@ -66,14 +79,19 @@ impl SkillIndex {
         scored.into_iter().map(|(_, _, _, s)| s.clone()).collect()
     }
 
+    /// Replaces the cached skill catalog with pre-merged skills (for example,
+    /// server skills merged with local skills via [`merge_skills`]).
+    pub fn set_skills(&mut self, skills: Vec<Skill>) {
+        self.skills = merge_skills(skills);
+        self.loaded = true;
+    }
+
     fn ensure_loaded(&mut self) {
         if self.loaded {
             return;
         }
-        let remote = LiveConnection::list_skills(&self.project_root, self.provider_id.as_deref())
-            .unwrap_or_default();
         let local = scan_local_skills(&self.project_root);
-        self.skills = merge_skills(remote.into_iter().chain(local));
+        self.skills = merge_skills(local);
         self.loaded = true;
     }
 }
@@ -136,7 +154,7 @@ pub fn scan_local_skills(project_root: &str) -> Vec<Skill> {
     merge_skills(out)
 }
 
-fn scan_skill_dir(dir: &Path, scope: &str, out: &mut Vec<Skill>) {
+pub fn scan_skill_dir(dir: &Path, scope: &str, out: &mut Vec<Skill>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -266,93 +284,4 @@ fn is_subsequence(haystack: &str, needle: &str) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_frontmatter_and_respects_user_invocable() {
-        let md = "---\nname: plan\ndescription: \"[OMX] Lightweight planning\"\nshort-description: Quick plan\n---\n\nBody";
-        let parsed = parse_skill_markdown(md, "fallback", "user", "/tmp/SKILL.md").unwrap();
-        assert_eq!(parsed.name, "plan");
-        assert_eq!(parsed.description, "Quick plan");
-
-        let hidden = "---\nname: internal\nuser-invocable: false\n---\n";
-        assert!(parse_skill_markdown(hidden, "internal", "user", "/tmp/SKILL.md").is_none());
-    }
-
-    #[test]
-    fn merges_by_scope_precedence_and_ranks_matches() {
-        let merged = merge_skills(vec![
-            Skill {
-                name: "code-review".into(),
-                description: "System review".into(),
-                scope: "system".into(),
-                path: "/sys".into(),
-            },
-            Skill {
-                name: "code-review".into(),
-                description: "User review".into(),
-                scope: "user".into(),
-                path: "/usr".into(),
-            },
-            Skill {
-                name: "code-review".into(),
-                description: "Repo review".into(),
-                scope: "repo".into(),
-                path: "/repo".into(),
-            },
-            Skill {
-                name: "plan".into(),
-                description: "Planning workflow".into(),
-                scope: "user".into(),
-                path: "/plan".into(),
-            },
-        ]);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].name, "code-review");
-        assert_eq!(merged[0].scope, "repo");
-        assert_eq!(merged[0].description, "Repo review");
-
-        let mut idx = SkillIndex {
-            project_root: String::new(),
-            provider_id: None,
-            skills: merged,
-            loaded: true,
-        };
-        let hits = idx.matches("pl");
-        assert_eq!(hits[0].name, "plan");
-        let desc_hits = idx.matches("workflow");
-        assert_eq!(desc_hits[0].name, "plan");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn discovers_symlinked_skill_directories_in_workspace() {
-        use std::os::unix::fs::symlink;
-
-        let base =
-            std::env::temp_dir().join(format!("penguins-skills-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let real_skill = base.join("shared/custom-skill");
-        let repo_skills = base.join("repo/.agents/skills");
-        std::fs::create_dir_all(&real_skill).unwrap();
-        std::fs::create_dir_all(&repo_skills).unwrap();
-        std::fs::write(
-            real_skill.join("SKILL.md"),
-            "---\nname: custom-skill\ndescription: Custom symlinked skill\n---\n",
-        )
-        .unwrap();
-        symlink(&real_skill, repo_skills.join("custom-skill")).unwrap();
-
-        let mut found = Vec::new();
-        scan_skill_dir(&repo_skills, "repo", &mut found);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].name, "custom-skill");
-        assert_eq!(found[0].scope, "repo");
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
 }

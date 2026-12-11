@@ -1,0 +1,694 @@
+//! Local T3 Code WebSocket [`Environment`] adapter (ADR-0001, ADR-0006).
+//!
+//! # Contracts & Lifecycle
+//! - **Validated destination before auth issuance:** [`LocalEnvironment::discover`] reads
+//!   `$T3CODE_HOME/userdata/server-runtime.json`, validates the loopback origin *before*
+//!   issuing a scoped bearer session via [`ReadSession`], and holds that RAII guard so even
+//!   a failed initial handshake revokes the issued session.
+//! - **No silent plaintext downgrade or remote token overwrite:** Caller-provided bearer tokens
+//!   (`connect_to` / `connect_remote`) are never replaced with local `t3 auth session` tokens,
+//!   and non-loopback `http://` origins are rejected (remote credentials require `https://`/`wss://`).
+//! - **Non-hanging snapshots & durable streaming (ADR-0001):** Subscription snapshots return as
+//!   soon as the initial `kind == "snapshot"` chunk arrives (with a bounded deadline), keep
+//!   durable shell/thread subscription intent across reconnects and token rotation (without
+//!   creating phantom new subscriptions on failed subscribes), and apply live incremental deltas
+//!   directly to cached snapshots.
+//! - **Disconnect & tracker hygiene:** Write, read, and parse failures mark the adapter
+//!   disconnected and clean stale tracker entries; reconnect and token rotation resubscribe
+//!   before declaring connected.
+//! - **Zero-duration polling:** [`Environment::poll_events`] with `Duration::ZERO` uses
+//!   `set_nonblocking(true)` rather than passing a zero timeout to `TcpStream::set_read_timeout`.
+//! - **Pinned v0.1.14 RPC schemas & ADR-0003 error taxonomy:** Uses `orchestration.launchThread`,
+//!   `message.dispatch` (with `attachments` & `deliveryIntent`), `thread.metadata.update`,
+//!   `queued-run.*`, and classifies Effect `Interrupt`/timeouts/disconnects/post-send parse
+//!   failures as [`EnvironmentError::Unconfirmed`] while reserving [`EnvironmentError::Rejected`]
+//!   for definitive server `Fail` responses.
+
+mod decode;
+mod events;
+mod exchange;
+mod transport;
+
+use super::rpc::{RpcFrame, RpcTracker};
+use super::{EnvEvent, Environment, EnvironmentError, ProjectRecord, SendResult, ShellSnapshot};
+use crate::models::{catalog_entries, default_selection};
+use crate::protocol::*;
+use crate::requests::{RequestSnapshot, Requests};
+use crate::skills::{Skill, merge_skills, scan_local_skills};
+use crate::t3::ReadSession;
+use decode::{
+    classify_rpc_exit, command_id, parse_skill_with_scope, rpc_value, timestamp, value_to_project,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use transport::{
+    AuthKind, RuntimeFile, SCOPES, SHELL_SUB_KEY, Socket, connect, resubscribe_socket,
+    shell_subscription, thread_sub_key, thread_subscription, unavailable, validate_destination,
+    write_frame,
+};
+
+/// Persistent multiplexed WebSocket [`Environment`] adapter for T3 Code v0.1.14+.
+pub struct LocalEnvironment {
+    id: String,
+    label: String,
+    origin: String,
+    kind: EnvironmentKind,
+    ssh_host: Option<String>,
+    socket: Socket,
+    auth: AuthKind,
+    auth_created: Instant,
+    tracker: RpcTracker,
+    shell_subscribed: bool,
+    tracked_threads: BTreeSet<String>,
+    retried_subscriptions: BTreeSet<String>,
+    pending_events: Vec<EnvEvent>,
+    shell: Option<ShellSnapshot>,
+    thread_cache: HashMap<String, ThreadSnapshotData>,
+    request_trackers: HashMap<String, Requests>,
+    thread_activity: HashMap<String, ThreadActivity>,
+    connected: bool,
+}
+
+struct ThreadActivity {
+    project_id: String,
+    busy: Option<bool>,
+}
+
+impl LocalEnvironment {
+    /// Discovers the local T3 Code server, validates loopback connectivity, mints scoped
+    /// bearer credentials, and opens a persistent multiplexed WebSocket.
+    pub fn discover() -> Result<Self, EnvironmentError> {
+        let base = std::env::var_os("T3CODE_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|p| p.join(".t3")))
+            .ok_or_else(|| {
+                EnvironmentError::Unavailable("Could not locate T3 Code's data directory.".into())
+            })?;
+        let runtime: RuntimeFile = serde_json::from_slice(
+            &std::fs::read(base.join("userdata/server-runtime.json")).map_err(unavailable)?,
+        )
+        .map_err(|e| {
+            EnvironmentError::Unavailable(format!("Could not read T3 runtime metadata: {e}"))
+        })?;
+        // Validate loopback destination BEFORE minting a bearer session.
+        let _ = validate_destination(&runtime.origin, true)?;
+        let session = ReadSession::issue_scopes(&SCOPES, "1h")
+            .map_err(|e| EnvironmentError::Auth(e.to_string()))?;
+        Self::connect_with_auth(
+            "local",
+            "Local T3",
+            runtime.origin,
+            EnvironmentKind::Local,
+            None,
+            AuthKind::ManagedLocal(session),
+        )
+    }
+
+    /// Connects to a local or test T3 WebSocket origin using caller-supplied bearer auth.
+    pub fn connect_to(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        origin: impl Into<String>,
+        bearer_token: impl Into<String>,
+    ) -> Result<Self, EnvironmentError> {
+        let id = id.into();
+        let kind = if id == "local" {
+            EnvironmentKind::Local
+        } else {
+            EnvironmentKind::Remote
+        };
+        Self::connect_with_auth(
+            id,
+            label,
+            origin.into(),
+            kind,
+            None,
+            AuthKind::Provided(bearer_token.into()),
+        )
+    }
+
+    /// Connects to a remote T3 Code server with caller-supplied bearer auth and optional `ssh_host`.
+    ///
+    /// Non-loopback origins must use `https://` or `wss://` (plaintext `http://` is rejected).
+    pub fn connect_remote(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        origin: impl Into<String>,
+        bearer_token: impl Into<String>,
+        ssh_host: Option<String>,
+    ) -> Result<Self, EnvironmentError> {
+        Self::connect_with_auth(
+            id,
+            label,
+            origin.into(),
+            EnvironmentKind::Remote,
+            ssh_host,
+            AuthKind::Provided(bearer_token.into()),
+        )
+    }
+
+    fn connect_with_auth(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        origin: String,
+        kind: EnvironmentKind,
+        ssh_host: Option<String>,
+        auth: AuthKind,
+    ) -> Result<Self, EnvironmentError> {
+        let require_loopback = auth.is_managed_local();
+        let socket = connect(&origin, auth.token(), require_loopback)?;
+        Ok(Self {
+            id: id.into(),
+            label: label.into(),
+            origin,
+            kind,
+            ssh_host,
+            socket,
+            auth,
+            auth_created: Instant::now(),
+            tracker: RpcTracker::default(),
+            shell_subscribed: false,
+            tracked_threads: BTreeSet::new(),
+            retried_subscriptions: BTreeSet::new(),
+            pending_events: Vec::new(),
+            shell: None,
+            thread_cache: HashMap::new(),
+            request_trackers: HashMap::new(),
+            thread_activity: HashMap::new(),
+            connected: true,
+        })
+    }
+
+    pub(super) fn mark_disconnected(&mut self) {
+        self.connected = false;
+        self.tracker = RpcTracker::default();
+        self.reset_stream_state();
+    }
+
+    fn ensure_authenticated(&mut self) -> Result<(), EnvironmentError> {
+        if !self.connected {
+            return self.reconnect();
+        }
+        if !self.auth.is_managed_local()
+            || self.auth_created.elapsed() < Duration::from_secs(55 * 60)
+        {
+            return Ok(());
+        }
+        // Rotate managed local session cleanly: mint new session, connect, and replay
+        // durable subscriptions before swapping state so old session revokes on Drop.
+        let new_session = ReadSession::issue_scopes(&SCOPES, "1h")
+            .map_err(|e| EnvironmentError::Auth(e.to_string()))?;
+        let mut new_socket = connect(&self.origin, &new_session.token, true)?;
+        let mut new_tracker = RpcTracker::default();
+        if let Err(err) = resubscribe_socket(
+            &mut new_socket,
+            &mut new_tracker,
+            self.shell_subscribed,
+            &self.tracked_threads,
+        ) {
+            self.mark_disconnected();
+            return Err(err);
+        }
+        self.socket = new_socket;
+        self.auth = AuthKind::ManagedLocal(new_session);
+        self.auth_created = Instant::now();
+        self.tracker = new_tracker;
+        self.reset_stream_state();
+        self.connected = true;
+        Ok(())
+    }
+
+    fn command(&mut self, command: Value) -> Result<Value, EnvironmentError> {
+        let values = self.rpc("orchestration.dispatchCommand", command)?;
+        let exit = values.last().cloned().unwrap_or(Value::Null);
+        classify_rpc_exit(&exit)?;
+        Ok(rpc_value(&exit))
+    }
+
+    fn reconnect(&mut self) -> Result<(), EnvironmentError> {
+        let require_loopback = self.auth.is_managed_local();
+        if self.auth.is_managed_local()
+            && self.auth_created.elapsed() >= Duration::from_secs(55 * 60)
+        {
+            let new_session = ReadSession::issue_scopes(&SCOPES, "1h")
+                .map_err(|e| EnvironmentError::Auth(e.to_string()))?;
+            self.auth = AuthKind::ManagedLocal(new_session);
+            self.auth_created = Instant::now();
+        }
+        let mut last = None;
+        for attempt in 0..5 {
+            match connect(&self.origin, self.auth.token(), require_loopback) {
+                Ok(mut socket) => {
+                    let mut tracker = RpcTracker::default();
+                    if let Err(err) = resubscribe_socket(
+                        &mut socket,
+                        &mut tracker,
+                        self.shell_subscribed,
+                        &self.tracked_threads,
+                    ) {
+                        self.mark_disconnected();
+                        last = Some(err);
+                        std::thread::sleep(Duration::from_millis(100 * (1 << attempt)));
+                        continue;
+                    }
+                    self.socket = socket;
+                    self.tracker = tracker;
+                    self.reset_stream_state();
+                    self.connected = true;
+                    self.pending_events.push(EnvEvent::ConnectionChanged {
+                        connected: true,
+                        message: None,
+                    });
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.mark_disconnected();
+                    last = Some(error);
+                    std::thread::sleep(Duration::from_millis(100 * (1 << attempt)));
+                }
+            }
+        }
+        self.mark_disconnected();
+        Err(last
+            .unwrap_or_else(|| EnvironmentError::Unavailable("Could not reconnect to T3.".into())))
+    }
+}
+
+impl Environment for LocalEnvironment {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn summary(&self) -> EnvironmentSummary {
+        EnvironmentSummary {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            kind: self.kind,
+            connected: self.connected,
+            ssh_host: self.ssh_host.clone(),
+        }
+    }
+
+    fn fetch_shell(&mut self) -> Result<ShellSnapshot, EnvironmentError> {
+        // Hub clients still need shell updates if the first snapshot loses its connection.
+        self.shell_subscribed = true;
+        let frame =
+            self.subscribe_and_read_snapshot(Some(SHELL_SUB_KEY), shell_subscription(), false)?;
+        decode::parse_shell(&self.id, &frame)
+    }
+
+    fn fetch_thread(&mut self, thread_id: &str) -> Result<ThreadSnapshotData, EnvironmentError> {
+        let keep = self.tracked_threads.contains(thread_id);
+        let frame = self.snapshot_thread(thread_id, true, keep)?;
+        decode::parse_thread(&self.id, &frame, self.shell.as_ref())
+    }
+
+    fn pending_requests_snapshot(
+        &mut self,
+        thread_id: &str,
+    ) -> Result<RequestSnapshot, EnvironmentError> {
+        // ADR-0003: always fetch a fresh unbounded snapshot (never reusing local cache).
+        let frame = self.snapshot_thread(thread_id, false, false)?;
+        Requests::snapshot(&frame).map_err(|e| EnvironmentError::Unconfirmed(e.to_string()))
+    }
+
+    fn list_models(&mut self) -> Result<Vec<ModelCatalogEntry>, EnvironmentError> {
+        let values = self.rpc("server.getConfig", json!({}))?;
+        let config = rpc_value(values.last().unwrap_or(&Value::Null));
+        Ok(catalog_entries(&config))
+    }
+
+    fn list_skills(
+        &mut self,
+        project_root: &str,
+        provider: Option<&str>,
+    ) -> Result<Vec<Skill>, EnvironmentError> {
+        let values = self.rpc("server.getConfig", json!({}))?;
+        let config = rpc_value(values.last().unwrap_or(&Value::Null));
+        let mut server = Vec::new();
+        for p in config["providers"].as_array().into_iter().flatten() {
+            let matches_provider = provider.is_none_or(|id| {
+                p["provider"].as_str() == Some(id) || p["instanceId"].as_str() == Some(id)
+            });
+            if !matches_provider {
+                continue;
+            }
+            for s in p["skills"].as_array().into_iter().flatten() {
+                if let Some(skill) = parse_skill_with_scope(s, "user") {
+                    server.push(skill);
+                }
+            }
+            for ws in p["workspaceSnapshots"].as_array().into_iter().flatten() {
+                if ws["cwd"].as_str() == Some(project_root) {
+                    for s in ws["skills"].as_array().into_iter().flatten() {
+                        if let Some(skill) = parse_skill_with_scope(s, "repo") {
+                            server.push(skill);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(merge_skills(
+            server.into_iter().chain(scan_local_skills(project_root)),
+        ))
+    }
+
+    fn list_branches(&mut self, project_id: &str) -> Result<Vec<BranchInfo>, EnvironmentError> {
+        let cwd = self
+            .shell
+            .as_ref()
+            .and_then(|s| s.projects.iter().find(|p| p.id == project_id))
+            .map(|p| p.workspace_root.clone())
+            .unwrap_or_else(|| project_id.into());
+        let values = self.rpc("git.listBranches", json!({"cwd": cwd}))?;
+        let data = rpc_value(values.last().unwrap_or(&Value::Null));
+        let mut branches = Vec::new();
+        for b in data["branches"].as_array().into_iter().flatten() {
+            if let Some(name) = b["name"].as_str() {
+                branches.push(BranchInfo {
+                    name: name.into(),
+                    is_default: b["isDefault"] == true || b["current"] == true,
+                    is_remote: b["isRemote"] == true,
+                });
+            }
+        }
+        Ok(branches)
+    }
+
+    fn add_project(&mut self, path: &str) -> Result<ProjectRecord, EnvironmentError> {
+        let title = std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path)
+            .to_owned();
+        let value = self.command(json!({
+            "type": "project.create",
+            "commandId": command_id(),
+            "projectId": command_id(),
+            "title": title,
+            "workspaceRoot": path,
+            "createdAt": timestamp(),
+        }))?;
+        value_to_project(&value)
+            .or_else(|| {
+                self.fetch_shell()
+                    .ok()?
+                    .projects
+                    .into_iter()
+                    .find(|p| p.workspace_root == path)
+            })
+            .ok_or_else(|| {
+                EnvironmentError::Unconfirmed("Project creation was not confirmed.".into())
+            })
+    }
+
+    fn create_thread(&mut self, spec: &CreateThreadSpec) -> Result<String, EnvironmentError> {
+        let workspace_strategy = match &spec.workspace {
+            WorkspaceTarget::CurrentCheckout => json!({"type": "root"}),
+            WorkspaceTarget::NewWorktree {
+                base_ref,
+                branch_name,
+            } => {
+                let mut obj = json!({"type": "worktree", "baseRef": base_ref});
+                if let Some(branch) = branch_name {
+                    obj["branch"] = json!(branch);
+                }
+                obj
+            }
+        };
+        let title = spec
+            .prompt
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("New thread");
+        let resolved_model = match &spec.model {
+            Some(m) => m.clone(),
+            None => {
+                let catalog = self.list_models()?;
+                catalog.first().map(default_selection).ok_or_else(|| {
+                    EnvironmentError::Unavailable(
+                        "No model available from T3 server config to launch thread.".into(),
+                    )
+                })?
+            }
+        };
+        let mut model_selection = json!({
+            "instanceId": resolved_model.instance_id,
+            "model": resolved_model.model,
+        });
+        if !resolved_model.options.is_empty() {
+            model_selection["options"] = json!(resolved_model.options);
+        }
+        let mut payload = json!({
+            "commandId": command_id(),
+            "projectId": spec.project_id,
+            "title": title,
+            "generateTitle": true,
+            "modelSelection": model_selection,
+            "runtimeMode": spec.runtime_mode.as_t3_str(),
+            "interactionMode": spec.interaction_mode.as_t3_str(),
+            "workspaceStrategy": workspace_strategy,
+        });
+        if !spec.prompt.trim().is_empty() {
+            payload["initialMessage"] = json!({
+                "messageId": command_id(),
+                "text": spec.prompt,
+                "attachments": [],
+            });
+        }
+        let values = self.rpc("orchestration.launchThread", payload)?;
+        let exit = values.last().cloned().unwrap_or(Value::Null);
+        classify_rpc_exit(&exit)?;
+        let value = rpc_value(&exit);
+        value["threadId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                EnvironmentError::Unconfirmed(
+                    "T3 did not return a threadId from launchThread.".into(),
+                )
+            })
+    }
+
+    fn send_message(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+    ) -> Result<SendResult, EnvironmentError> {
+        let busy = self.thread_is_busy(thread_id)?;
+        let dispatch_mode = if busy {
+            json!({"type": "queue_after_active"})
+        } else {
+            json!({"type": "start_immediately"})
+        };
+        let value = self.command(json!({
+            "type": "message.dispatch",
+            "commandId": command_id(),
+            "threadId": thread_id,
+            "messageId": command_id(),
+            "text": text,
+            "attachments": [],
+            "deliveryIntent": "auto",
+            "dispatchMode": dispatch_mode,
+        }))?;
+        Ok(SendResult {
+            thread_id: thread_id.into(),
+            run_id: value["runId"].as_str().map(str::to_owned),
+            queued: busy || value["queued"] == true,
+        })
+    }
+
+    fn interrupt_turn(
+        &mut self,
+        thread_id: &str,
+        run_id: &str,
+        hold_queue: bool,
+    ) -> Result<(), EnvironmentError> {
+        self.command(json!({
+            "type": "run.interrupt",
+            "commandId": command_id(),
+            "threadId": thread_id,
+            "runId": run_id,
+            "holdQueue": hold_queue,
+        }))?;
+        Ok(())
+    }
+
+    fn respond_request(
+        &mut self,
+        thread_id: &str,
+        request_id: &str,
+        response: RequestResponse,
+    ) -> Result<(), EnvironmentError> {
+        let mut command = json!({
+            "type": "runtime-request.respond",
+            "commandId": command_id(),
+            "threadId": thread_id,
+            "requestId": request_id,
+        });
+        match response {
+            RequestResponse::Decision { decision } => command["decision"] = json!(decision),
+            RequestResponse::Answers { answers } => command["answers"] = Value::Object(answers),
+        }
+        self.command(command)?;
+        Ok(())
+    }
+
+    fn set_model(
+        &mut self,
+        thread_id: &str,
+        model: &ModelSelection,
+    ) -> Result<(), EnvironmentError> {
+        let mut selection = json!({"instanceId": model.instance_id, "model": model.model});
+        if !model.options.is_empty() {
+            selection["options"] = json!(model.options);
+        }
+        self.command(json!({
+            "type": "thread.model-selection.set",
+            "commandId": command_id(),
+            "threadId": thread_id,
+            "modelSelection": selection,
+        }))?;
+        Ok(())
+    }
+
+    fn set_runtime_mode(
+        &mut self,
+        thread_id: &str,
+        mode: RuntimeMode,
+    ) -> Result<(), EnvironmentError> {
+        self.command(json!({
+            "type": "thread.runtime-mode.set",
+            "commandId": command_id(),
+            "threadId": thread_id,
+            "runtimeMode": mode.as_t3_str(),
+        }))?;
+        Ok(())
+    }
+
+    fn set_interaction_mode(
+        &mut self,
+        thread_id: &str,
+        mode: InteractionMode,
+    ) -> Result<(), EnvironmentError> {
+        self.command(json!({
+            "type": "thread.interaction-mode.set",
+            "commandId": command_id(),
+            "threadId": thread_id,
+            "interactionMode": mode.as_t3_str(),
+        }))?;
+        Ok(())
+    }
+
+    fn rename_thread(&mut self, thread_id: &str, title: &str) -> Result<(), EnvironmentError> {
+        self.command(json!({
+            "type": "thread.metadata.update",
+            "commandId": command_id(),
+            "threadId": thread_id,
+            "title": title,
+        }))?;
+        Ok(())
+    }
+
+    fn archive_thread(&mut self, thread_id: &str) -> Result<(), EnvironmentError> {
+        self.command(json!({
+            "type": "thread.archive",
+            "commandId": command_id(),
+            "threadId": thread_id,
+        }))?;
+        Ok(())
+    }
+
+    fn delete_thread(
+        &mut self,
+        thread_id: &str,
+        _remove_clean_worktree: bool,
+    ) -> Result<(), EnvironmentError> {
+        // Pinned T3 v0.1.14 `thread.delete` schema takes only commandId + threadId (optional onlyIfUnused).
+        // Clean local worktree removal is verified and executed separately by the caller.
+        self.command(json!({
+            "type": "thread.delete",
+            "commandId": command_id(),
+            "threadId": thread_id,
+        }))?;
+        self.thread_activity.remove(thread_id);
+        self.drop_thread_snapshot(thread_id);
+        Ok(())
+    }
+
+    fn edit_queued_message(
+        &mut self,
+        thread_id: &str,
+        message_id: &str,
+        text: &str,
+    ) -> Result<(), EnvironmentError> {
+        self.command(json!({
+            "type": "queued-run.edit",
+            "commandId": command_id(),
+            "threadId": thread_id,
+            "runId": message_id,
+            "text": text,
+        }))?;
+        Ok(())
+    }
+
+    fn cancel_queued_message(
+        &mut self,
+        thread_id: &str,
+        message_id: &str,
+    ) -> Result<(), EnvironmentError> {
+        self.command(json!({
+            "type": "queued-run.cancel",
+            "commandId": command_id(),
+            "threadId": thread_id,
+            "runId": message_id,
+        }))?;
+        Ok(())
+    }
+
+    fn resume_held_queue(&mut self, thread_id: &str) -> Result<(), EnvironmentError> {
+        self.command(json!({
+            "type": "queue.resume",
+            "commandId": command_id(),
+            "threadId": thread_id,
+        }))?;
+        Ok(())
+    }
+
+    fn subscribe_thread(&mut self, thread_id: &str) -> Result<(), EnvironmentError> {
+        self.ensure_authenticated()?;
+        let key = thread_sub_key(thread_id);
+        self.retried_subscriptions.remove(&key);
+        if self.tracker.subscription_id(&key).is_none() {
+            self.start_subscription(Some(&key), thread_subscription(thread_id, true))?;
+        }
+        self.tracked_threads.insert(thread_id.to_owned());
+        Ok(())
+    }
+
+    fn unsubscribe_thread(&mut self, thread_id: &str) -> Result<(), EnvironmentError> {
+        self.tracked_threads.remove(thread_id);
+        self.drop_thread_snapshot(thread_id);
+        self.pending_events.retain(|event| {
+            !matches!(event, EnvEvent::ThreadUpdated(snapshot) if snapshot.meta.thread_id == thread_id)
+        });
+        let key = thread_sub_key(thread_id);
+        self.retried_subscriptions.remove(&key);
+        if let Some(id) = self.tracker.unsubscribe(&key)
+            && self.connected
+            && write_frame(&mut self.socket, RpcFrame::Interrupt { id }.encode()).is_err()
+        {
+            self.mark_disconnected();
+        }
+        Ok(())
+    }
+
+    fn poll_events(&mut self, timeout: Duration) -> Result<Vec<EnvEvent>, EnvironmentError> {
+        self.poll_events_inner(timeout)
+    }
+}

@@ -1,4 +1,36 @@
+//! Workspace file indexing for `@path` fuzzy mentions and compact path formatting helpers.
+//!
+//! Ignores build/VCS noise directories (`.git`, `target`, `node_modules`, etc.) and ranks
+//! exact/prefix/substring/subsequence matches deterministically.
+
 use std::path::Path;
+
+/// Replaces a leading `$HOME` prefix with `~` for compact display in headers and pickers.
+pub fn shorten_path(path: &str) -> String {
+    if let Some(home) = std::env::home_dir()
+        && let Some(home_str) = home.to_str()
+        && let Some(rest) = path.strip_prefix(home_str)
+    {
+        if rest.is_empty() {
+            return "~".to_owned();
+        }
+        if rest.starts_with('/') {
+            return format!("~{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+/// Formats `path` relative to `project_root` when inside it, falling back to [`shorten_path`].
+pub fn relative_path(path: &str, project_root: &str) -> String {
+    let clean_root = project_root.trim_end_matches('/');
+    if let Some(rest) = path.strip_prefix(clean_root)
+        && let Some(rel) = rest.strip_prefix('/')
+    {
+        return rel.to_owned();
+    }
+    shorten_path(path)
+}
 
 const MAX_FILES: usize = 3000;
 const MAX_DEPTH: usize = 8;
@@ -131,31 +163,4 @@ fn is_subsequence(haystack: &str, needle: &str) -> bool {
         }
     }
     false
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn indexes_workspace_files_and_ranks_fuzzy_matches() {
-        let dir = std::env::temp_dir().join(format!("penguins-files-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::write(dir.join("src/main.rs"), "").unwrap();
-        std::fs::write(dir.join("src/ui.rs"), "").unwrap();
-        std::fs::write(dir.join("README.md"), "").unwrap();
-        std::fs::write(dir.join("target/debug/penguins"), "").unwrap();
-        std::fs::write(dir.join(".git/HEAD"), "").unwrap();
-
-        let mut index = FileIndex::new(dir.to_string_lossy().into_owned());
-        let all = index.matches("", 10);
-        assert_eq!(all, vec!["README.md", "src/main.rs", "src/ui.rs"]);
-        assert_eq!(index.matches("ui", 10), vec!["src/ui.rs"]);
-        assert_eq!(index.matches("smr", 10), vec!["src/main.rs"]);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }
