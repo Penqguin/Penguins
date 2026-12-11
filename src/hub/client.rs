@@ -1,18 +1,20 @@
 //! Unix domain socket [`HubClient`] adapter for Sidebar and Thread pane processes (ADR-0007).
 //!
 //! # Framing, Timeout & Reconnect Contract
-//! - Speaks newline-delimited JSON [`HubWireMessage`] frames over a persistent Unix stream.
-//! - Zero-duration polls (`timeout.is_zero()`) switch the socket to nonblocking mode instead of
-//!   calling `set_read_timeout(Some(Duration::ZERO))` (which Rust rejects with `EINVAL`),
-//!   buffering any partial bytes in `partial_line` so incomplete frames are never lost.
+//! - Speaks newline-delimited JSON [`HubWireMessage`] frames over a persistent Unix stream,
+//!   bounding incoming lines at `MAX_RESPONSE_FRAME_BYTES` (16 MiB).
+//! - Zero-duration polls (`timeout.is_zero()`) switch the socket to nonblocking mode,
+//!   buffering partial bytes in `partial_line` and restoring blocking mode after the read.
 //! - Retains `socket_path` and last subscription request so a pane can transparently reconnect
 //!   after a Hub restart without dropping in-memory state (such as a saved ADR-0003 response).
 //! - While awaiting a matching `Response { id }`, interleaved asynchronous `Event` frames are
 //!   queued in FIFO order for subsequent [`HubClient::poll_event`] calls.
 
+use super::{MAX_RESPONSE_FRAME_BYTES, is_browse_pane};
 use crate::protocol::{HubClient, HubEvent, HubRequest, HubResponse, HubWireMessage};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -49,26 +51,42 @@ impl UnixSocketHubClient {
         })
     }
 
+    fn reset_broken_stream(&mut self) {
+        let _ = self.writer.shutdown(Shutdown::Both);
+        self.partial_line = Vec::new();
+        self.ready_lines.clear();
+        self.disconnected = true;
+    }
+
     fn reconnect(&mut self) -> Result<(), String> {
         let writer = UnixStream::connect(&self.socket_path)
             .map_err(|e| format!("reconnect to Penguins Hub: {e}"))?;
         let reader = writer.try_clone().map_err(|e| e.to_string())?;
         self.writer = writer;
         self.reader = reader;
-        self.partial_line.clear();
+        self.partial_line = Vec::new();
         self.ready_lines.clear();
         self.disconnected = false;
-        if let Some(sub) = self.last_subscription.clone()
-            && let Ok(resp) = self.send_and_await(sub)
-        {
-            match resp {
-                HubResponse::Thread(Some(snap)) => {
-                    self.queued_events.push_back(HubEvent::ThreadUpdated(snap));
+        if let Some(sub) = self.last_subscription.clone() {
+            let sidebar = matches!(sub, HubRequest::SubscribeSidebar);
+            let browse = matches!(&sub, HubRequest::SubscribeThread { pane_id, .. } if is_browse_pane(pane_id));
+            let replay = match self.send_and_await(sub) {
+                Ok(HubResponse::Sidebar(snap)) if sidebar => {
+                    Ok(Some(HubEvent::SidebarUpdated(snap)))
                 }
-                HubResponse::Sidebar(snap) => {
-                    self.queued_events.push_back(HubEvent::SidebarUpdated(snap));
+                Ok(HubResponse::Thread(snap)) if !sidebar => Ok(snap.map(HubEvent::ThreadUpdated)),
+                // The Hub keeps a failed Browse subscription registered for Sidebar switches.
+                Ok(HubResponse::Error(err)) if browse => Ok(Some(HubEvent::Error(err))),
+                Ok(HubResponse::Error(err)) | Err(err) => Err(err),
+                Ok(_) => Err("Unexpected Hub subscription response.".into()),
+            };
+            match replay {
+                Ok(Some(event)) => self.queued_events.push_back(event),
+                Ok(None) => {}
+                Err(err) => {
+                    self.reset_broken_stream();
+                    return Err(format!("Restore Penguins Hub subscription: {err}"));
                 }
-                _ => {}
             }
         }
         Ok(())
@@ -82,21 +100,37 @@ impl UnixSocketHubClient {
         for &byte in bytes {
             if byte == b'\n' {
                 let raw = std::mem::take(&mut self.partial_line);
-                let line =
-                    String::from_utf8(raw).map_err(|e| format!("non-UTF8 Hub frame: {e}"))?;
+                let line = match String::from_utf8(raw) {
+                    Ok(line) => line,
+                    Err(e) => {
+                        self.reset_broken_stream();
+                        return Err(format!("non-UTF8 Hub frame: {e}"));
+                    }
+                };
                 self.ready_lines.push_back(line);
             } else {
+                if self.partial_line.len() >= MAX_RESPONSE_FRAME_BYTES {
+                    self.reset_broken_stream();
+                    return Err(format!(
+                        "Hub frame exceeds maximum size ({MAX_RESPONSE_FRAME_BYTES} bytes)."
+                    ));
+                }
                 self.partial_line.push(byte);
             }
         }
         Ok(())
     }
 
+    fn parse_wire_line(&mut self, line: &str) -> Result<HubWireMessage, String> {
+        serde_json::from_str(line).map_err(|e| {
+            self.reset_broken_stream();
+            format!("invalid Hub frame: {e}")
+        })
+    }
+
     fn read_wire(&mut self, timeout: Duration) -> Result<Option<HubWireMessage>, String> {
         if let Some(line) = self.drain_ready_line() {
-            return serde_json::from_str(&line)
-                .map(Some)
-                .map_err(|e| format!("invalid Hub frame: {e}"));
+            return self.parse_wire_line(&line).map(Some);
         }
 
         let mut buf = [0u8; 4096];
@@ -107,31 +141,30 @@ impl UnixSocketHubClient {
             let read_res = loop {
                 match self.reader.read(&mut buf) {
                     Ok(0) => {
-                        self.disconnected = true;
+                        self.reset_broken_stream();
                         break Err("Penguins Hub closed the connection.".to_owned());
                     }
                     Ok(n) => {
-                        self.push_bytes(&buf[..n])?;
-                        if !self.ready_lines.is_empty() {
-                            break Ok(true);
+                        if let Err(err) = self.push_bytes(&buf[..n]) {
+                            break Err(err);
+                        }
+                        if let Some(line) = self.drain_ready_line() {
+                            break Ok(Some(line));
                         }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(false),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(None),
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        self.disconnected = true;
+                        self.reset_broken_stream();
                         break Err(e.to_string());
                     }
                 }
             };
             let _ = self.reader.set_nonblocking(false);
-            if !read_res? {
-                return Ok(None);
-            }
-            let line = self.drain_ready_line().unwrap_or_default();
-            return serde_json::from_str(&line)
-                .map(Some)
-                .map_err(|e| format!("invalid Hub frame: {e}"));
+            return match read_res? {
+                Some(line) => self.parse_wire_line(&line).map(Some),
+                None => Ok(None),
+            };
         }
 
         self.reader
@@ -151,15 +184,13 @@ impl UnixSocketHubClient {
             }
             match self.reader.read(&mut buf) {
                 Ok(0) => {
-                    self.disconnected = true;
+                    self.reset_broken_stream();
                     return Err("Penguins Hub closed the connection.".into());
                 }
                 Ok(n) => {
                     self.push_bytes(&buf[..n])?;
                     if let Some(line) = self.drain_ready_line() {
-                        return serde_json::from_str(&line)
-                            .map(Some)
-                            .map_err(|e| format!("invalid Hub frame: {e}"));
+                        return self.parse_wire_line(&line).map(Some);
                     }
                 }
                 Err(e)
@@ -172,7 +203,7 @@ impl UnixSocketHubClient {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    self.disconnected = true;
+                    self.reset_broken_stream();
                     return Err(e.to_string());
                 }
             }
@@ -190,7 +221,7 @@ impl UnixSocketHubClient {
             .write_all(&encoded)
             .and_then(|_| self.writer.flush())
         {
-            self.disconnected = true;
+            self.reset_broken_stream();
             return Err(err.to_string());
         }
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -248,12 +279,10 @@ impl HubClient for UnixSocketHubClient {
             return Ok(Some(event));
         }
         if self.disconnected {
-            if self.reconnect().is_ok() {
-                return Ok(Some(HubEvent::Notice(
-                    "Reconnected to Penguins Hub.".into(),
-                )));
-            }
-            return Err("Penguins Hub disconnected.".into());
+            self.reconnect()?;
+            return Ok(Some(HubEvent::Notice(
+                "Reconnected to Penguins Hub.".into(),
+            )));
         }
         let deadline = Instant::now() + timeout;
         loop {

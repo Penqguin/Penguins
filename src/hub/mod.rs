@@ -4,18 +4,50 @@
 //! - [`socket_path`] creates and verifies a user-owned, non-symlink `0700` runtime directory
 //!   (`$XDG_RUNTIME_DIR/penguins` or `/tmp/penguins-<uid>/penguins`), hashing
 //!   `(tmux_socket, session)` into a deterministic socket filename.
-//! - [`SessionLock`] acquires an exclusive OS advisory lock (`File::try_lock`) on a sibling
-//!   `.lock` file across stale-socket inspection, bind, serve, and unlink so two Hubs never race.
-//! - [`is_socket_file`] uses `symlink_metadata` so Penguins never unlinks a regular file,
-//!   directory, or symlink when cleaning up a stale socket path.
+//! - [`SessionLock`] holds an exclusive OS advisory lock on a persistent sibling `.lock` file
+//!   across stale-socket inspection, bind, serve, and unlink.
+//! - The daemon checks endpoint ownership and inode identity before pathname operations. These
+//!   checks and the operations are separate filesystem calls. They assume trusted parent
+//!   directories with stable ancestry and cooperating processes.
 
 pub mod client;
 pub mod server;
 
+const MAX_RESPONSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+fn is_browse_pane(pane_id: &str) -> bool {
+    pane_id == "browse" || pane_id.starts_with("browse-")
+}
+
 use std::collections::hash_map::DefaultHasher;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::hash::{Hash, Hasher};
+use std::io::ErrorKind;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+impl From<&Metadata> for FileIdentity {
+    fn from(meta: &Metadata) -> Self {
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+        }
+    }
+}
+
+fn path_metadata(path: &Path) -> Result<Option<Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("inspect Hub path `{}`: {error}", path.display())),
+    }
+}
 
 /// Exclusive per-socket advisory lock held for the lifetime of a running [`server::HubServer`].
 ///
@@ -32,21 +64,42 @@ impl Drop for SessionLock {
 }
 
 /// Acquires an exclusive non-blocking lock guarding `socket_path` against concurrent Hub startup.
+/// The socket path must have trusted parent directories that stay stable while the lock is held.
 pub fn acquire_session_lock(socket_path: &Path) -> Result<SessionLock, String> {
+    acquire_session_lock_for_uid(socket_path, current_uid()?)
+}
+
+fn acquire_session_lock_for_uid(socket_path: &Path, uid: u32) -> Result<SessionLock, String> {
     let lock_path = socket_path.with_extension("lock");
-    let mut opts = OpenOptions::new();
-    opts.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts
+    let open_error = |error| format!("open Hub lock file `{}`: {error}", lock_path.display());
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
         .open(&lock_path)
-        .map_err(|e| format!("open Hub lock file `{}`: {e}", lock_path.display()))?;
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let expected = lock_identity(&lock_path, uid)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .map_err(open_error)?;
+            if expected != FileIdentity::from(&file.metadata().map_err(open_error)?) {
+                return Err(format!(
+                    "Hub lock file `{}` changed during open.",
+                    lock_path.display()
+                ));
+            }
+            file
+        }
+        Err(error) => return Err(open_error(error)),
+    };
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(SessionLock { _file: file }),
+            Ok(()) => break,
             Err(std::fs::TryLockError::WouldBlock) => {
                 return Err(format!(
                     "A Penguins Hub is already running for `{}`.",
@@ -61,6 +114,26 @@ pub fn acquire_session_lock(socket_path: &Path) -> Result<SessionLock, String> {
             }
         }
     }
+    let opened = FileIdentity::from(&file.metadata().map_err(open_error)?);
+    if lock_identity(&lock_path, uid)? != opened {
+        return Err(format!(
+            "Hub lock file `{}` changed during lock acquisition.",
+            lock_path.display()
+        ));
+    }
+    Ok(SessionLock { _file: file })
+}
+
+fn lock_identity(path: &Path, uid: u32) -> Result<FileIdentity, String> {
+    let meta = path_metadata(path)?
+        .ok_or_else(|| format!("Hub lock file `{}` disappeared.", path.display()))?;
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 {
+        return Err(format!(
+            "Hub lock file `{}` must be a regular file owned by the current user with a single link.",
+            path.display()
+        ));
+    }
+    Ok(FileIdentity::from(&meta))
 }
 
 /// Returns `true` only if `path` exists as a Unix domain socket (never following symlinks).

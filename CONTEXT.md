@@ -8,6 +8,9 @@ Penguins is a tmux-backed terminal workspace and TUI for T3 Code environments, p
 A T3 Code server instance (local or remote) that hosts projects, threads, and runs.  
 _Avoid_: Host, backend, server
 
+**Hub**
+The session-scoped daemon that keeps Environments connected and shares their live state with the Sidebar and Thread panes.
+
 **Project**  
 A workspace registered in an Environment that groups related threads.
 
@@ -42,8 +45,8 @@ The conversation history shown for a thread.
 **Composer**  
 The place to write a message, pick new-thread options, and attach paths while viewing a Thread pane's transcript.
 
-**Draft**:
-An unsent message in the composer that remains editable as live replies arrive.
+**Draft**
+An unsent message in the Composer, kept separately for each Environment and Thread, that remains editable as live replies arrive.
 
 **Turn**  
 One run of the agent in a T3 Code thread. It can continue while Penguins is closed.

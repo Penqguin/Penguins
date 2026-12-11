@@ -306,14 +306,16 @@ impl HubClient for StandaloneHubClient {
                 Ok(HubResponse::Sidebar(self.triage.sidebar_snapshot()))
             }
             HubRequest::SubscribeThread { thread_id, .. } => {
-                if let Some(prev) = self.subscribed_thread.take()
-                    && self.subscribed_thread.as_deref() != Some(prev.as_str())
+                if self.subscribed_thread != thread_id
+                    && let Some(prev) = self.subscribed_thread.take()
                 {
                     let _ = self.env.unsubscribe_thread(&prev);
                 }
                 if let Some(tid) = thread_id {
+                    if let Err(err) = self.env.subscribe_thread(&tid) {
+                        return Ok(HubResponse::Error(err.to_string()));
+                    }
                     self.triage.set_focused_thread(Some(tid.clone()));
-                    let _ = self.env.subscribe_thread(&tid);
                     self.subscribed_thread = Some(tid.clone());
                     match self.env.fetch_thread(&tid) {
                         Ok(mut snap) => {

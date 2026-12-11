@@ -184,21 +184,20 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
     let snapshot = env.fetch_shell().unwrap();
     assert_eq!(snapshot.projects[0].id, "p1");
 
-    // Zero-duration poll must never fail with EINVAL.
-    let _ = env.poll_events(Duration::ZERO).unwrap();
-
-    // Receive live incremental shell delta without closing the stream.
-    let mut saw_live_thread = false;
+    // The zero-duration poll may receive the live delta if it is already buffered.
+    let mut saw_live_thread = env.poll_events(Duration::ZERO).unwrap().iter().any(|ev| {
+        matches!(ev, EnvEvent::ShellUpdated(shell) if shell.threads.iter().any(|t| t.meta.thread_id == "t1"))
+    });
     for _ in 0..20 {
+        if saw_live_thread {
+            break;
+        }
         for ev in env.poll_events(Duration::from_millis(50)).unwrap() {
             if let EnvEvent::ShellUpdated(shell) = ev
                 && shell.threads.iter().any(|t| t.meta.thread_id == "t1")
             {
                 saw_live_thread = true;
             }
-        }
-        if saw_live_thread {
-            break;
         }
     }
     assert!(saw_live_thread);

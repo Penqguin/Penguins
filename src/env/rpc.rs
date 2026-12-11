@@ -129,7 +129,9 @@ impl RpcTracker {
         payload: Value,
     ) -> (String, Value) {
         let (id, frame) = self.begin(tag, payload);
-        self.subscriptions.insert(key.into(), id.clone());
+        if let Some(previous) = self.subscriptions.insert(key.into(), id.clone()) {
+            self.pending.remove(&previous);
+        }
         (id, frame)
     }
 
@@ -170,17 +172,21 @@ impl RpcTracker {
     pub fn accept(&mut self, value: &Value) -> Vec<(String, RpcUpdate)> {
         RpcFrame::decode_many(value)
             .into_iter()
-            .filter_map(|frame| match frame {
-                RpcFrame::Chunk { id, values } if self.pending.contains(&id) => {
-                    Some((id, RpcUpdate::Chunk(values)))
-                }
-                RpcFrame::Exit { id, exit } if self.pending.remove(&id) => {
-                    self.subscriptions.retain(|_, v| v != &id);
-                    Some((id, RpcUpdate::Exit(exit)))
-                }
-                RpcFrame::Event(event) => Some((String::new(), RpcUpdate::Event(event))),
-                _ => None,
-            })
+            .filter_map(|frame| self.accept_frame(frame))
             .collect()
+    }
+
+    pub(super) fn accept_frame(&mut self, frame: RpcFrame) -> Option<(String, RpcUpdate)> {
+        match frame {
+            RpcFrame::Chunk { id, values } if self.pending.contains(&id) => {
+                Some((id, RpcUpdate::Chunk(values)))
+            }
+            RpcFrame::Exit { id, exit } if self.pending.remove(&id) => {
+                self.subscriptions.retain(|_, v| v != &id);
+                Some((id, RpcUpdate::Exit(exit)))
+            }
+            RpcFrame::Event(event) => Some((String::new(), RpcUpdate::Event(event))),
+            _ => None,
+        }
     }
 }
