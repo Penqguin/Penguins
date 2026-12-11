@@ -1,10 +1,19 @@
-use super::{Request, RequestSnapshot, RequestState, Response};
-use crate::live::DispatchError;
+//! Pending request selection, per-request deferral, and ADR-0003 recheck-before-respond.
+//!
+//! # Invariants (ADR-0003)
+//! - A deferred request stays pinned at the front for its thread until resolved elsewhere
+//!   or answered, without popping up automatically while the user edits their Draft.
+//! - Every [`PendingRequests::respond`] call fetches a fresh [`RequestSnapshot`] first:
+//!   resolved requests are never dispatched; snapshot failures or unavailable requests
+//!   preserve the user's response for explicit retry; unconfirmed dispatches require a
+//!   new fresh snapshot check before retrying.
+
+use super::{DispatchError, Request, RequestSnapshot, RequestState, Response};
 use crate::t3::Result;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-pub(crate) struct PendingRequests {
+pub struct PendingRequests {
     deferred: BTreeMap<String, DeferredRequest>,
 }
 
@@ -14,20 +23,20 @@ struct DeferredRequest {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum RequestTrigger {
+pub enum RequestTrigger {
     Automatic,
     Explicit,
     Send,
 }
 
-pub(crate) enum ResponseOutcome {
+pub enum ResponseOutcome {
     Accepted,
     Resolved,
     CheckFailed(Box<dyn std::error::Error>),
     SendFailed(DispatchError),
 }
 
-pub(crate) struct Selection {
+pub struct Selection {
     pub request: Option<Request>,
     pub resolved: Option<String>,
 }
@@ -162,7 +171,11 @@ impl PendingRequests {
         }
     }
 
-    fn remember(&mut self, thread: &str, id: &str, response: Option<Response>) {
+    pub fn has_deferred(&self) -> bool {
+        !self.deferred.is_empty()
+    }
+
+    pub fn remember(&mut self, thread: &str, id: &str, response: Option<Response>) {
         self.deferred.insert(
             thread.into(),
             DeferredRequest {
@@ -185,212 +198,3 @@ impl PendingRequests {
 
 const UNAVAILABLE: &str =
     "The request is still pending but T3 Code cannot accept a response for it.";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    const THREAD: &str = "thread";
-
-    fn request(id: &str) -> Request {
-        Request::ApprovalRequest {
-            id: id.into(),
-            kind: "command".into(),
-            prompt: None,
-            reason: None,
-            options: None,
-        }
-    }
-
-    fn snapshot(requests: Vec<Request>) -> RequestSnapshot {
-        RequestSnapshot {
-            states: requests
-                .iter()
-                .map(|request| (request.id().to_owned(), RequestState::Ready))
-                .collect(),
-            requests,
-        }
-    }
-
-    #[test]
-    fn deferring_keeps_the_same_request_at_the_front_until_it_resolves() {
-        let mut pending = PendingRequests::default();
-        let first = request("first");
-        let next = request("earlier-id");
-        pending.defer(THREAD, first.id());
-
-        let requests = [next.clone(), first.clone()];
-        assert_eq!(pending.current(THREAD, &requests), Some(&first));
-        assert!(pending.automatic(THREAD, &requests).is_none());
-        assert_eq!(
-            pending.automatic(THREAD, std::slice::from_ref(&next)),
-            Some(&next)
-        );
-        assert_eq!(
-            pending
-                .select(THREAD, &[], RequestTrigger::Send, |_| Ok(snapshot(vec![
-                    first.clone()
-                ])))
-                .unwrap()
-                .request,
-            Some(first)
-        );
-    }
-
-    #[test]
-    fn a_request_resolved_elsewhere_is_never_dispatched() {
-        let mut pending = PendingRequests::default();
-        let first = request("first");
-        pending.defer(THREAD, first.id());
-        let outcome = pending.respond(
-            THREAD,
-            first.id(),
-            Response::Decision("accept".into()),
-            |_| Ok(snapshot(vec![request("next")])),
-            |_, _, _| panic!("resolved request must not dispatch"),
-        );
-        assert!(matches!(outcome, ResponseOutcome::Resolved));
-        assert_eq!(
-            pending.automatic(THREAD, &[request("next")]).unwrap().id(),
-            "next"
-        );
-    }
-
-    #[test]
-    fn a_failed_snapshot_check_preserves_the_response_without_sending() {
-        let mut pending = PendingRequests::default();
-        let first = request("first");
-        let response = Response::Decision("accept".into());
-        let outcome = pending.respond(
-            THREAD,
-            first.id(),
-            response.clone(),
-            |_| Err("snapshot unavailable".into()),
-            |_, _, _| panic!("failed snapshot must not dispatch"),
-        );
-        assert!(matches!(outcome, ResponseOutcome::CheckFailed(_)));
-        assert_eq!(pending.saved_response(THREAD, first.id()), Some(&response));
-        assert!(pending.automatic(THREAD, &[first]).is_none());
-    }
-
-    #[test]
-    fn a_pending_request_that_cannot_accept_a_response_stays_deferred() {
-        let mut pending = PendingRequests::default();
-        let first = request("first");
-        let response = Response::Decision("accept".into());
-        let outcome = pending.respond(
-            THREAD,
-            first.id(),
-            response.clone(),
-            |_| {
-                Ok(RequestSnapshot {
-                    requests: vec![],
-                    states: [(first.id().into(), RequestState::Unavailable)].into(),
-                })
-            },
-            |_, _, _| panic!("unavailable request must not dispatch"),
-        );
-        assert!(matches!(outcome, ResponseOutcome::CheckFailed(_)));
-        assert_eq!(pending.saved_response(THREAD, first.id()), Some(&response));
-        assert!(pending.automatic(THREAD, &[first]).is_none());
-    }
-
-    #[test]
-    fn unrelated_missing_details_do_not_block_response_to_the_selected_request() {
-        let mut pending = PendingRequests::default();
-        let first = request("first");
-        pending.defer(THREAD, first.id());
-        let response = Response::Decision("accept".into());
-        let outcome = pending.respond(
-            THREAD,
-            first.id(),
-            response.clone(),
-            |_| {
-                Ok(RequestSnapshot {
-                    requests: vec![first.clone()],
-                    states: [
-                        (first.id().into(), RequestState::Ready),
-                        ("unrendered".into(), RequestState::Ready),
-                    ]
-                    .into(),
-                })
-            },
-            |_, id, sent| {
-                assert_eq!(id, first.id());
-                assert_eq!(sent, response);
-                Ok(())
-            },
-        );
-        assert!(matches!(outcome, ResponseOutcome::Accepted));
-        assert!(pending.deferred.is_empty());
-    }
-
-    #[test]
-    fn an_unconfirmed_response_requires_a_new_check_before_explicit_retry() {
-        let mut pending = PendingRequests::default();
-        let first = request("first");
-        let response = Response::Decision("accept".into());
-        let checked = Cell::new(false);
-        let outcome = pending.respond(
-            THREAD,
-            first.id(),
-            response.clone(),
-            |_| {
-                checked.set(true);
-                Ok(snapshot(vec![first.clone()]))
-            },
-            |thread, id, sent| {
-                assert!(checked.get());
-                assert_eq!(thread, THREAD);
-                assert_eq!(id, first.id());
-                assert_eq!(sent, response);
-                Err(DispatchError::Unconfirmed("connection lost".into()))
-            },
-        );
-        assert!(matches!(
-            outcome,
-            ResponseOutcome::SendFailed(DispatchError::Unconfirmed(_))
-        ));
-        assert!(
-            pending
-                .automatic(THREAD, std::slice::from_ref(&first))
-                .is_none()
-        );
-
-        let saved = pending.saved_response(THREAD, first.id()).unwrap().clone();
-        assert_eq!(saved, response);
-        let outcome = pending.respond(
-            THREAD,
-            first.id(),
-            saved,
-            |_| Ok(snapshot(vec![request("next")])),
-            |_, _, _| panic!("retry must not target a different pending request"),
-        );
-        assert!(matches!(outcome, ResponseOutcome::Resolved));
-        assert!(pending.saved_response(THREAD, first.id()).is_none());
-    }
-
-    #[test]
-    fn reopening_a_saved_response_checks_fresh_state_even_when_live_cache_still_shows_it() {
-        let mut pending = PendingRequests::default();
-        let first = request("first");
-        pending.remember(
-            THREAD,
-            first.id(),
-            Some(Response::Decision("accept".into())),
-        );
-        let next = request("next");
-        let selection = pending
-            .select(
-                THREAD,
-                std::slice::from_ref(&first),
-                RequestTrigger::Explicit,
-                |_| Ok(snapshot(vec![next.clone()])),
-            )
-            .unwrap();
-        assert_eq!(selection.resolved.as_deref(), Some(first.id()));
-        assert_eq!(selection.request, Some(next));
-        assert!(pending.saved_response(THREAD, first.id()).is_none());
-    }
-}

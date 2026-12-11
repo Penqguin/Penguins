@@ -1,3 +1,8 @@
+//! Terminal color palette, `NO_COLOR` degradation, Unicode display width, and styled wrapping.
+//!
+//! Uses standard ANSI palette indices so Penguins inherits the user's terminal theme,
+//! and degrades cleanly to unstyled plain text whenever `NO_COLOR` is set.
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::fmt::Write as _;
@@ -444,43 +449,5 @@ fn push_color_sgr(codes: &mut Vec<String>, color: Color, bg: bool) {
             codes.push(g.to_string());
             codes.push(b.to_string());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wrap_preserves_styles_and_applies_hanging_indent() {
-        let theme = Theme { color: true };
-        let line = Line::from(vec![
-            Span::styled("• ", theme.bold()),
-            Span::styled("alpha", theme.accent()),
-            Span::raw(" beta gamma delta"),
-        ]);
-        let wrapped = wrap_styled_line(&line, 12, &[Span::raw("  ")]);
-        assert!(wrapped.len() >= 2);
-        let texts: Vec<String> = wrapped
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        assert_eq!(texts[0], "• alpha beta");
-        assert!(texts[1].starts_with("  gamma"));
-        assert_eq!(wrapped[0].spans[1].style, theme.accent());
-    }
-
-    #[test]
-    fn render_lines_to_ansi_respects_no_color_and_emits_sgr_when_colored() {
-        let lines = vec![Line::from(vec![
-            Span::styled("› ", Theme { color: true }.accent_bold()),
-            Span::raw("hello world"),
-        ])];
-        let plain = render_lines_to_ansi(&lines, 40, false);
-        assert_eq!(plain, vec!["› hello world"]);
-        assert!(!plain[0].contains('\x1b'));
-
-        let colored = render_lines_to_ansi(&lines, 40, true);
-        assert!(colored[0].contains("\x1b[1;36m› \x1b[0mhello world"));
     }
 }

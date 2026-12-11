@@ -1,23 +1,46 @@
 # Penguins
 
-Penguins is a terminal chat interface for T3 Code projects and threads.
+Penguins is a tmux-backed terminal workspace and TUI for T3 Code environments, projects, and threads.
 
 ## Language
 
+**Environment**  
+A T3 Code server instance (local or remote) that hosts projects, threads, and runs.  
+_Avoid_: Host, backend, server
+
 **Project**  
-A workspace registered in T3 Code that groups related threads.
+A workspace registered in an Environment that groups related threads.
 
 **Thread**  
-A conversation stored by T3 Code that can be resumed from Penguins or another T3 Code client.
+A conversation stored by an Environment that can be resumed from Penguins or another T3 Code client.
 
-**Active thread**  
-The thread selected in Penguins as the destination for the next message.
+**Focused thread**  
+The thread bound to the currently focused Thread pane.  
+_Avoid_: Active thread (ambiguous when multiple Thread panes are open side-by-side)
+
+**Sidebar**  
+The docked tmux pane listing Environments, Projects, Threads (with collapsible subagent trees), and active Workflows with live Attention states.
+
+**Thread pane**  
+An alt-screen Penguins pane bound to a single Thread, showing its Transcript, activity, and Composer.
+
+**Thread window**  
+A tmux window dedicated to a Thread once it gains a Companion shell, secondary panel split, side-by-side split, or explicit pin. Plain single-pane browsing reuses a window in-place.
+
+**Companion shell**  
+An interactive tmux shell pane opened in a Thread's checkout or git worktree (locally or via configured SSH for a remote Environment).
+
+**Workflow**  
+A durable multi-step run in an Environment that can pause for a human question and surface in Sidebar triage.
+
+**Attention state**  
+The Sidebar triage state for a Thread or Workflow, ordered by priority: `Blocked`, `Failed`, `Working`, `Done` (unread), or `Idle`. Tracks `Deferred` separately per pending request ID and shows queued follow-up counts alongside the state.
 
 **Transcript**  
 The conversation history shown for a thread.
 
-**Composer**:
-The place to write a message while viewing the active thread's transcript.
+**Composer**  
+The place to write a message, pick new-thread options, and attach paths while viewing a Thread pane's transcript.
 
 **Draft**:
 An unsent message in the composer that remains editable as live replies arrive.

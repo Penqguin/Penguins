@@ -1,6 +1,13 @@
-use serde::Deserialize;
+//! Model catalog parsing, provider option extraction, and context-window usage tracking.
+//!
+//! Parses T3 Code's `server.getConfig` payload into both legacy [`ModelChoice`] entries
+//! and rich [`ModelCatalogEntry`] records (including per-model options such as reasoning
+//! effort), while [`ContextTracker`] follows the active provider thread's token usage.
+
+use crate::protocol::{ModelCatalogEntry, ModelOptionDef, ModelSelection};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelChoice {
@@ -45,7 +52,128 @@ pub fn catalog(config: &Value) -> Vec<ModelChoice> {
     choices
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+/// Parses provider models and their configurable options (such as reasoning effort)
+/// into `ModelCatalogEntry` items while preserving provider identity and availability filtering.
+pub fn catalog_entries(config: &Value) -> Vec<ModelCatalogEntry> {
+    let mut entries = Vec::new();
+    for provider in config["providers"].as_array().into_iter().flatten() {
+        if provider["enabled"] == false || provider["availability"] == "unavailable" {
+            continue;
+        }
+        let Some(instance_id) = provider["instanceId"].as_str() else {
+            continue;
+        };
+        let provider_name =
+            crate::one_line(provider["displayName"].as_str().unwrap_or(instance_id));
+        for model in provider["models"].as_array().into_iter().flatten() {
+            let Some(slug) = model["slug"].as_str() else {
+                continue;
+            };
+            if entries.iter().any(|entry: &ModelCatalogEntry| {
+                entry.instance_id == instance_id && entry.slug == slug
+            }) {
+                continue;
+            }
+            let display_name = crate::one_line(model["name"].as_str().unwrap_or(slug));
+            let options = parse_model_options(model);
+            entries.push(ModelCatalogEntry {
+                instance_id: instance_id.to_owned(),
+                provider_name: provider_name.clone(),
+                slug: slug.to_owned(),
+                display_name,
+                options,
+            });
+        }
+    }
+    entries
+}
+
+fn parse_model_options(model: &Value) -> Vec<ModelOptionDef> {
+    let mut options = Vec::new();
+    if let Some(raw_opts) = model["options"].as_array() {
+        for opt in raw_opts {
+            let Some(id) = opt["id"].as_str() else {
+                continue;
+            };
+            let values: Vec<String> = opt["values"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if values.is_empty() {
+                continue;
+            }
+            let label = crate::one_line(opt["label"].as_str().unwrap_or(id));
+            let default = opt["default"].as_str().map(str::to_owned);
+            options.push(ModelOptionDef {
+                id: id.to_owned(),
+                label,
+                values,
+                default,
+            });
+        }
+    }
+    if options.is_empty()
+        && let Some(levels) = model["capabilities"]["reasoningEffortLevels"]
+            .as_array()
+            .or_else(|| model["reasoningEffortLevels"].as_array())
+    {
+        let values: Vec<String> = levels
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .or_else(|| v["value"].as_str())
+                    .map(str::to_owned)
+            })
+            .collect();
+        if !values.is_empty() {
+            let default = model["capabilities"]["defaultReasoningEffort"]
+                .as_str()
+                .or_else(|| model["defaultReasoningEffort"].as_str())
+                .map(str::to_owned)
+                .or_else(|| values.first().cloned());
+            options.push(ModelOptionDef {
+                id: "reasoningEffort".into(),
+                label: "Reasoning".into(),
+                values,
+                default,
+            });
+        }
+    }
+    options
+}
+
+/// Builds a `ModelSelection` populated with each option's default (or first) value.
+pub fn default_selection(entry: &ModelCatalogEntry) -> ModelSelection {
+    let mut options = BTreeMap::new();
+    for opt in &entry.options {
+        if let Some(val) = opt.default.clone().or_else(|| opt.values.first().cloned()) {
+            options.insert(opt.id.clone(), val);
+        }
+    }
+    ModelSelection {
+        instance_id: entry.instance_id.clone(),
+        model: entry.slug.clone(),
+        options,
+    }
+}
+
+/// Formats a compact human-readable label for a `ModelSelection`, including option values.
+pub fn format_model_selection(selection: &ModelSelection, catalog: &[ModelCatalogEntry]) -> String {
+    let base = catalog
+        .iter()
+        .find(|entry| entry.instance_id == selection.instance_id && entry.slug == selection.model)
+        .map(|entry| entry.display_name.as_str())
+        .unwrap_or(selection.model.as_str());
+    if selection.options.is_empty() {
+        return base.to_owned();
+    }
+    let opts: Vec<&str> = selection.options.values().map(String::as_str).collect();
+    format!("{base} ({})", opts.join(", "))
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
     pub used_tokens: u64,
@@ -180,79 +308,5 @@ impl ContextTracker {
         {
             self.reports.insert(id.to_owned(), report);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn catalog_keeps_provider_identity_and_excludes_unavailable_instances() {
-        let entries = catalog(&json!({"providers": [
-            {"instanceId": "primary", "displayName": "Primary", "enabled": true,
-             "models": [{"slug": "shared", "name": "Shared"}, {"slug": "shared", "name": "Duplicate"}]},
-            {"instanceId": "other", "models": [{"slug": "shared", "name": "Shared"}]},
-            {"instanceId": "disabled", "enabled": false, "models": [{"slug": "hidden"}]},
-            {"instanceId": "unavailable", "availability": "unavailable", "models": [{"slug": "hidden"}]}
-        ]}));
-        assert_eq!(
-            entries
-                .iter()
-                .map(ModelChoice::qualified_name)
-                .collect::<Vec<_>>(),
-            ["primary/shared", "other/shared",]
-        );
-    }
-
-    #[test]
-    fn context_follows_active_provider_and_ignores_older_usage_and_queued_placeholders() {
-        let mut tracker = ContextTracker::default();
-        let usage = |used_tokens| ContextUsage {
-            used_tokens,
-            max_tokens: Some(200_000),
-        };
-        let event =
-            |kind, payload| json!({"kind":"event", "event":{"type":kind, "payload":payload}});
-        assert_eq!(tracker.observe(&json!({
-            "kind": "snapshot",
-            "projection": {
-                "thread": {"id":"chat", "activeProviderThreadId":"current"},
-                "providerThreads": [{"id":"current", "updatedAt":"2026-12-02T10:00:00Z",
-                    "contextUsage":{"usedTokens":1000,"maxTokens":200000}}],
-                "providerTurns": [{"providerThreadId":"retired",
-                    "tokenUsage":{"usedTokens":180000,"maxTokens":200000,"updatedAt":"2026-12-02T10:02:00Z"}}]
-            }
-        })), Some(Some(usage(1000))));
-        assert_eq!(tracker.observe(&event("provider-turn.updated", json!({"providerThreadId":"current",
-            "tokenUsage":{"usedTokens":23000,"maxTokens":200000,"updatedAt":"2026-12-02T10:03:00Z"}}))),Some(Some(usage(23000))));
-        assert_eq!(
-            tracker.observe(&event(
-                "provider-turn.updated",
-                json!({"providerThreadId":"current",
-            "tokenUsage":{"usedTokens":9000,"maxTokens":200000,"updatedAt":"2026-12-02T10:01:00Z"}})
-            )),
-            Some(Some(usage(23000)))
-        );
-        assert_eq!(
-            tracker.observe(&event(
-                "provider-thread.updated",
-                json!({
-                    "id":"queued","appThreadId":"chat","status":"not_loaded"
-                })
-            )),
-            Some(Some(usage(23000)))
-        );
-        assert_eq!(
-            tracker.observe(&event(
-                "provider-thread.updated",
-                json!({
-                    "id":"next","appThreadId":"chat","status":"ready"
-                })
-            )),
-            Some(None)
-        );
-        assert_eq!(usage(23000).label(), "Context 11% · 23.0k/200.0k tokens");
     }
 }

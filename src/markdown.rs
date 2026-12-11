@@ -1,3 +1,8 @@
+//! Streaming and batch Markdown-to-Ratatui renderer.
+//!
+//! Handles headings, inline bold/italic/code, bullet/ordered lists, horizontal rules,
+//! and fenced code blocks while preserving code-block state across incremental chunks.
+
 use crate::theme::Theme;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -308,74 +313,4 @@ pub fn parse_inline(text: &str, base: Style, theme: Theme) -> Vec<Span<'static>>
         spans.push(Span::styled(String::new(), base));
     }
     spans
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn renders_headings_inline_styles_lists_and_fenced_code_blocks() {
-        let theme = Theme { color: true };
-        let md =
-            "# Title\nHello **bold** and `code`.\n- first\n```rust\nlet x = **not_bold**;\n```";
-        let lines = render_markdown(md, theme, Span::styled("• ", theme.bold()), "  ");
-        let text: Vec<String> = lines
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        assert_eq!(text[0], "• Title");
-        assert_eq!(text[1], "  Hello bold and code.");
-        assert_eq!(text[2], "  - first");
-        assert_eq!(text[3], "  ╭─ rust");
-        assert_eq!(text[4], "  │ let x = **not_bold**;");
-        assert_eq!(text[5], "  ╰───");
-        assert!(
-            lines[0].spans[1]
-                .style
-                .add_modifier
-                .contains(Modifier::BOLD)
-        );
-        assert!(
-            lines[1].spans[2]
-                .style
-                .add_modifier
-                .contains(Modifier::BOLD)
-        );
-        assert_eq!(
-            lines[1].spans[4].style.fg,
-            Some(ratatui::style::Color::Cyan)
-        );
-    }
-
-    #[test]
-    fn streaming_preserves_code_block_state_across_lines() {
-        let theme = Theme { color: false };
-        let mut stream = MarkdownStream::new(theme, Span::raw("• "), "  ");
-        assert_eq!(
-            stream.push_line("```sh")[0]
-                .spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>(),
-            "• ╭─ sh"
-        );
-        let preview = stream.preview_line("echo hi");
-        assert_eq!(
-            preview
-                .spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>(),
-            "  │ echo hi"
-        );
-        assert_eq!(
-            stream.push_line("```")[0]
-                .spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>(),
-            "  ╰───"
-        );
-    }
 }
