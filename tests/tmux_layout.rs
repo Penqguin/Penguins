@@ -53,7 +53,7 @@ fn visual_options_are_session_scoped_with_exact_target_and_never_bind_globally()
             .iter()
             .any(|c| c.first().map(String::as_str) == Some("set-option")
                 && c.iter().any(|s| s == "-t")
-                && c.iter().any(|s| s == "=penguins"))
+                && c.iter().any(|s| s == "=penguins:"))
     );
     assert!(
         !calls

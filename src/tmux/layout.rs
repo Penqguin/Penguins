@@ -3,7 +3,7 @@
 //! # Contracts & Invariants
 //! - All session targets use exact tmux matching (`=<session>`) so Penguins never collides with
 //!   similarly prefixed user sessions (e.g. `penguins-dev`).
-//! - All visual options are scoped strictly to the Penguins tmux session (`set-option -t =<session>`).
+//! - Visual options target the exact Penguins session and its active window (`set-option -t =<session>:`).
 //! - **Zero global keybinding mutations:** this module must never invoke `bind-key` or modify
 //!   server-wide key tables so the user's `.tmux.conf` remains untouched (ADR-0005).
 //! - **Pane-index independence:** resizing captures the Sidebar's `%pane_id` directly via
@@ -81,7 +81,7 @@ impl<R: TmuxRunner> TmuxLayout<R> {
         format!("={}", self.session)
     }
 
-    /// Exact session-scoped target for window/pane operations (`=<session>:`).
+    /// Exact target for operations that resolve a window or pane (`=<session>:`).
     ///
     /// On tmux 3.7c, bare `=<session>` can fall back to prefix resolution when tmux expects
     /// a window or pane target; appending `:` anchors lookup strictly to this session's active
@@ -141,7 +141,7 @@ impl<R: TmuxRunner> TmuxLayout<R> {
 
     /// Applies session-scoped visual options without mutating global tmux key tables (ADR-0005).
     pub fn set_options(&self) -> Result<(), String> {
-        let target = self.exact_session();
+        let target = self.exact_session_window();
         for (key, value) in [("status", "on"), ("mouse", "on"), ("remain-on-exit", "off")] {
             self.checked(&["set-option", "-t", &target, key, value])?;
         }
