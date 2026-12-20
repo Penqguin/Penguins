@@ -6,22 +6,31 @@
 //! unconditionally on [`Drop`] (including early error exits).
 
 pub mod composer;
+mod mascot;
 pub mod modals;
+pub mod side_chat;
 pub mod sidebar;
 pub mod standalone;
 pub mod thread_pane;
+mod thread_search;
+pub mod tree;
 
 pub use composer::{ComposerAction, ComposerFocus, ComposerState, NewThreadOptions};
 pub use modals::{Modal, ModalOutcome, ModalResult, PaletteAction, PendingRequestCard};
+pub use side_chat::{SideChatBadge, SideChatState};
 pub use sidebar::{Sidebar, SidebarRow, run_sidebar_loop};
 pub use standalone::{StandaloneHubClient, run_standalone};
-pub use thread_pane::{PaneFocus, ThreadPane, run_thread_pane_loop};
+pub use thread_pane::{PaneFocus, ThreadPane, run_thread_pane_loop, run_thread_pane_loop_scoped};
+pub use tree::{TreeModal, TreeOutcome, TreeSelection};
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::{
     cursor,
-    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
+    event::{
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -40,12 +49,22 @@ impl TerminalSession {
     /// Enters raw mode + alternate screen (and optional mouse capture).
     pub fn enter(mouse: bool) -> io::Result<Self> {
         enable_raw_mode()?;
-        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste) {
+        if let Err(err) = execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableFocusChange
+        ) {
             let _ = disable_raw_mode();
             return Err(err);
         }
         if mouse && let Err(err) = execute!(io::stdout(), EnableMouseCapture) {
-            let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+            let _ = execute!(
+                io::stdout(),
+                DisableFocusChange,
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            );
             let _ = disable_raw_mode();
             return Err(err);
         }
@@ -58,7 +77,12 @@ impl TerminalSession {
                 if mouse {
                     let _ = execute!(io::stdout(), DisableMouseCapture);
                 }
-                let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+                let _ = execute!(
+                    io::stdout(),
+                    DisableFocusChange,
+                    DisableBracketedPaste,
+                    LeaveAlternateScreen
+                );
                 let _ = disable_raw_mode();
                 Err(err)
             }
@@ -85,6 +109,7 @@ impl Drop for TerminalSession {
         let _ = execute!(
             io::stdout(),
             DisableMouseCapture,
+            DisableFocusChange,
             DisableBracketedPaste,
             LeaveAlternateScreen,
             cursor::Show

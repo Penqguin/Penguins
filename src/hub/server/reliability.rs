@@ -1,0 +1,101 @@
+//! ADR-0010 send dispatch classification and ID-based reconciliation helpers.
+
+use super::Core;
+use crate::env::{EnvironmentError, correlate_sent_message, generate_client_message_id};
+use crate::protocol::{HubResponse, SendDispatchResult};
+
+/// Dispatches a message (or queued follow-up) tagged with a stable `client_message_id`.
+///
+/// Classifies failures strictly per ADR-0010:
+/// - `Unavailable` / `Auth` -> `PreWriteFailed` (no bytes reached T3; text remains editable)
+/// - `Rejected` / `Unsupported` -> `Rejected` (authoritative refusal; no fallback)
+/// - `Unconfirmed` / `Transport` -> `Unconfirmed` (write may have reached T3; ZERO automatic
+///   retry, original text preserved separately for explicit user review)
+pub(super) fn dispatch_send_message(
+    core: &mut Core,
+    env_id: String,
+    thread_id: String,
+    text: String,
+    client_message_id: Option<String>,
+) -> HubResponse {
+    let message_id = client_message_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(generate_client_message_id);
+    let Some(env) = core.environments.get_mut(&env_id) else {
+        return HubResponse::SendOutcome(SendDispatchResult::PreWriteFailed {
+            reason: "Unknown environment".into(),
+        });
+    };
+    match env.send_message_with_id(&thread_id, &text, &message_id) {
+        Ok(res) => HubResponse::SendOutcome(SendDispatchResult::Accepted {
+            thread_id: res.thread_id,
+            run_id: res.run_id,
+            client_message_id: message_id,
+            queued: res.queued,
+        }),
+        Err(EnvironmentError::Unavailable(reason) | EnvironmentError::Auth(reason)) => {
+            HubResponse::SendOutcome(SendDispatchResult::PreWriteFailed { reason })
+        }
+        Err(EnvironmentError::Rejected(reason) | EnvironmentError::Unsupported(reason)) => {
+            HubResponse::SendOutcome(SendDispatchResult::Rejected { reason })
+        }
+        Err(err) => HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
+            env_id,
+            thread_id,
+            client_message_id: message_id,
+            text,
+            reason: err.to_string(),
+        }),
+    }
+}
+
+/// Refreshes authoritative Thread state and checks ONLY stable `client_message_id` correlation.
+///
+/// Never infers receipt from matching prompt text alone (ADR-0010).
+pub(super) fn reconcile_send(
+    core: &mut Core,
+    env_id: String,
+    thread_id: String,
+    client_message_id: String,
+    text: String,
+) -> HubResponse {
+    let Some(env) = core.environments.get_mut(&env_id) else {
+        return HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
+            env_id,
+            thread_id,
+            client_message_id,
+            text,
+            reason: "Unknown environment".into(),
+        });
+    };
+    match env.fetch_thread(&thread_id) {
+        Ok(snapshot) => {
+            if correlate_sent_message(&snapshot, &client_message_id) {
+                let queued = snapshot
+                    .queued_messages
+                    .iter()
+                    .any(|q| q.id == client_message_id);
+                HubResponse::SendOutcome(SendDispatchResult::Reconciled {
+                    thread_id,
+                    client_message_id,
+                    queued,
+                })
+            } else {
+                HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
+                    env_id,
+                    thread_id,
+                    client_message_id,
+                    text,
+                    reason: "Message ID was not confirmed in the refreshed Thread snapshot. Retry manually if it did not arrive.".into(),
+                })
+            }
+        }
+        Err(err) => HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
+            env_id,
+            thread_id,
+            client_message_id,
+            text,
+            reason: format!("Could not refresh Thread to reconcile send: {err}"),
+        }),
+    }
+}

@@ -12,6 +12,7 @@ use penguins::protocol::{
 };
 use penguins::requests::{Choice, Decision, Question, Request, RequestSnapshot, RequestState};
 use penguins::skills::Skill;
+use penguins::state::WorkspaceState;
 use penguins::tui::standalone::StandaloneHubClient;
 use penguins::tui::thread_pane::{PaneFocus, ThreadPane};
 use ratatui::Terminal;
@@ -24,6 +25,17 @@ use std::time::Duration;
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn new_pane(pane_id: &str) -> ThreadPane {
+    ThreadPane::new_with_state(
+        pane_id.into(),
+        "local".into(),
+        Some("t1".into()),
+        Some("p1".into()),
+        &Config::default(),
+        WorkspaceState::in_memory(),
+    )
 }
 
 fn key_mod(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -105,11 +117,13 @@ fn sample_snapshot(
             status: "completed".into(),
             active_run_id: None,
             parent_thread_id: None,
+            lineage: Default::default(),
             worktree_path: Some("/tmp/wt".into()),
             branch: Some("feat/tui".into()),
             model: None,
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
+            settled: false,
             updated_at: None,
         },
         project_root: "/tmp/proj".into(),
@@ -153,13 +167,7 @@ fn thread_pane_reports_focus_at_bottom_for_done_unread_and_shows_new_messages_ba
         },
     );
     let mut client = FakeHubClient::new(Some(snap.clone()));
-    let mut pane = ThreadPane::new(
-        "pane-1".into(),
-        "local".into(),
-        Some("t1".into()),
-        Some("p1".into()),
-        &Config::default(),
-    );
+    let mut pane = new_pane("pane-1");
     pane.sync_initial(&mut client).unwrap();
 
     // Sync at bottom should report ReportFocusAtBottom to clear DoneUnread.
@@ -232,13 +240,7 @@ fn thread_pane_expands_activity_and_copies_reply_and_code_block_with_osc52() {
         ThreadAttention::default(),
     );
     let mut client = FakeHubClient::new(Some(snap));
-    let mut pane = ThreadPane::new(
-        "pane-1".into(),
-        "local".into(),
-        Some("t1".into()),
-        Some("p1".into()),
-        &Config::default(),
-    );
+    let mut pane = new_pane("pane-1");
     let local_copied = Arc::new(Mutex::new(Vec::new()));
     let osc_sink = Arc::new(Mutex::new(Vec::new()));
     pane.set_clipboard_sink(
@@ -313,13 +315,7 @@ fn inline_request_card_defers_with_esc_preserving_draft_and_rechecks_on_submit()
     snap.attention.state = AttentionState::Blocked;
 
     let mut client = FakeHubClient::new(Some(snap));
-    let mut pane = ThreadPane::new(
-        "pane-1".into(),
-        "local".into(),
-        Some("t1".into()),
-        Some("p1".into()),
-        &Config::default(),
-    );
+    let mut pane = new_pane("pane-1");
     pane.composer.set_draft("keep my draft intact");
     pane.sync_initial(&mut client).unwrap();
 
@@ -403,13 +399,7 @@ fn multi_question_request_card_and_archive_modal_checkbox_default_unchecked() {
         }],
     }];
     let mut client = FakeHubClient::new(Some(snap));
-    let mut pane = ThreadPane::new(
-        "pane-1".into(),
-        "local".into(),
-        Some("t1".into()),
-        Some("p1".into()),
-        &Config::default(),
-    );
+    let mut pane = new_pane("pane-1");
     pane.sync_initial(&mut client).unwrap();
 
     client
@@ -719,20 +709,14 @@ fn standalone_client_supports_ctrl_t_thread_switching_and_draft_preservation() {
         request_state: RequestState::Ready,
     };
     let mut client = StandaloneHubClient::new(Box::new(env));
-    let mut pane = ThreadPane::new(
-        "standalone".into(),
-        "local".into(),
-        Some("t1".into()),
-        Some("p1".into()),
-        &Config::default(),
-    );
+    let mut pane = new_pane("standalone");
     pane.standalone_mode = true;
     pane.sync_initial(&mut client).unwrap();
-    pane.composer.set_draft("draft in t1");
+    pane.handle_paste("draft in t1");
 
-    // Open Ctrl+T thread picker, filter to Second Thread, press Enter -> switches to t2.
+    // Open Ctrl+F thread picker, filter to Second Thread, press Enter -> switches to t2.
     pane.handle_key(
-        key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL),
         &mut client,
     )
     .unwrap();
@@ -744,9 +728,9 @@ fn standalone_client_supports_ctrl_t_thread_switching_and_draft_preservation() {
     assert_eq!(pane.thread_id.as_deref(), Some("t2"));
     assert_eq!(pane.composer.text(), "");
 
-    // Switch back to t1 via Ctrl+T -> draft in t1 is restored!
+    // Switch back to t1 via Ctrl+F -> draft in t1 is restored!
     pane.handle_key(
-        key_mod(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        key_mod(KeyCode::Char('f'), KeyModifiers::CONTROL),
         &mut client,
     )
     .unwrap();
@@ -788,13 +772,7 @@ fn new_command_detaches_from_active_thread_and_mode_pills_toggle_once() {
         .responses
         .push_back(HubResponse::Projects(Vec::new()));
 
-    let mut pane = ThreadPane::new(
-        "browse".into(),
-        "local".into(),
-        Some("t1".into()),
-        Some("p1".into()),
-        &Config::default(),
-    );
+    let mut pane = new_pane("browse");
     pane.sync_initial(&mut client).unwrap();
     assert_eq!(pane.thread_id.as_deref(), Some("t1"));
 
@@ -868,13 +846,7 @@ fn new_command_detaches_from_active_thread_and_mode_pills_toggle_once() {
 fn archive_delete_blocks_when_shell_job_inspection_fails() {
     let snap = sample_snapshot(Vec::new(), ThreadAttention::default());
     let mut client = FakeHubClient::new(Some(snap.clone()));
-    let mut pane = ThreadPane::new(
-        "browse".into(),
-        "local".into(),
-        Some("t1".into()),
-        Some("p1".into()),
-        &Config::default(),
-    );
+    let mut pane = new_pane("browse");
     pane.sync_initial(&mut client).unwrap();
 
     // Open command palette (Ctrl+P), filter to Archive, and inject a CheckShellJobs error.
@@ -930,13 +902,7 @@ fn archive_confirmation_surfaces_hub_error_and_disconnected_send_preserves_draft
         inner: FakeHubClient::new(Some(snap.clone())),
         fail_next_send: true,
     };
-    let mut pane = ThreadPane::new(
-        "browse".into(),
-        "local".into(),
-        Some("t1".into()),
-        Some("p1".into()),
-        &Config::default(),
-    );
+    let mut pane = new_pane("browse");
     pane.sync_initial(&mut client).unwrap();
 
     // 1. Disconnected send preserves the exact raw editor text (including escaped `//new`) so

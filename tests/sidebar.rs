@@ -78,11 +78,13 @@ fn make_meta(
         status: "idle".into(),
         active_run_id: None,
         parent_thread_id: parent.map(str::to_owned),
+        lineage: Default::default(),
         worktree_path: None,
         branch: None,
         model: None,
         runtime_mode: RuntimeMode::FullAccess,
         interaction_mode: InteractionMode::Default,
+        settled: false,
         updated_at: None,
     }
 }
@@ -203,7 +205,10 @@ fn sidebar_keys_dispatch_actions_and_next_blocked_expands_ancestors() {
     let mut sidebar = Sidebar::new(&Config::default());
     sidebar.sync_initial(&mut client).unwrap();
 
-    // Navigate with j without dispatching Open/Peek.
+    // Navigate with j past Running section header and Penguins project header without dispatching Open/Peek.
+    sidebar
+        .handle_key(key(KeyCode::Char('j')), &mut client)
+        .unwrap();
     sidebar
         .handle_key(key(KeyCode::Char('j')), &mut client)
         .unwrap();
@@ -427,4 +432,51 @@ fn sidebar_archive_blocks_when_shell_job_check_errors() {
         toast.contains("tmux inspection failed"),
         "expected error toast, got: {toast}"
     );
+}
+
+#[test]
+fn double_click_requires_the_same_chat_after_a_live_reorder() {
+    for overlay in [false, true] {
+        let mut snapshot = sample_snapshot(false, false);
+        let mut client = FakeHubClient::new(snapshot.clone());
+        let mut sidebar = Sidebar::new(&Config::default());
+        sidebar.apply_snapshot(snapshot.clone());
+        let mut terminal = Terminal::new(TestBackend::new(40, 18)).unwrap();
+        terminal.draw(|f| sidebar.render(f, f.area())).unwrap();
+        let index = sidebar
+            .rows
+            .iter()
+            .position(|r| r.thread_id() == Some("t-fail"))
+            .unwrap();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 10,
+            row: sidebar.row_screen_y(index).unwrap(),
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut opens = |sidebar: &mut Sidebar| {
+            if overlay {
+                sidebar
+                    .handle_overlay_mouse(click, &mut client)
+                    .unwrap()
+                    .is_some()
+            } else {
+                let before = client.requests.len();
+                sidebar.handle_mouse(click, &mut client).unwrap();
+                client.requests.len() > before
+            }
+        };
+        assert!(!opens(&mut sidebar));
+        snapshot.projects[0].threads[1].attention.state = AttentionState::Blocked;
+        sidebar.apply_snapshot(snapshot);
+        assert_eq!(sidebar.rows[index].thread_id(), Some("t-def"));
+        assert!(
+            !opens(&mut sidebar),
+            "a different chat moved under the cursor"
+        );
+        assert!(
+            opens(&mut sidebar),
+            "two clicks on the same chat should open it"
+        );
+    }
 }

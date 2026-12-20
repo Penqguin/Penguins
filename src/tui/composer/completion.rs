@@ -54,6 +54,16 @@ impl CompletionPopup {
 }
 
 impl ComposerState {
+    /// Returns `true` when a slash, `@file`, or `$skill` completion popup is currently visible.
+    pub fn has_active_popup(
+        &self,
+        project_open: bool,
+        files: &mut FileIndex,
+        skills: &mut SkillIndex,
+    ) -> bool {
+        !self.build_popup(project_open, files, skills).is_empty()
+    }
+
     pub(super) fn build_popup(
         &self,
         project_open: bool,

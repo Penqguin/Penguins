@@ -1,6 +1,9 @@
+use super::view::thread_indent_cols;
 use super::{Sidebar, SidebarRow};
-use crate::protocol::{HubClient, HubRequest, HubResponse, SidebarAction};
+use crate::keybindings::ShortcutAction;
+use crate::protocol::{HubClient, HubRequest, HubResponse, SidebarAction, SidebarToggleMode};
 use crate::tui::modals::{ArchiveDeleteModal, Modal, ModalOutcome, ModalResult, RenameThreadModal};
+use crate::tui::thread_search::SidebarSection;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -26,37 +29,81 @@ impl Sidebar {
         }
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let has_mod = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
         if self.filter_active {
             return self.handle_filter_key(key);
         }
 
+        if let Some(action) = self.shortcuts.match_action(key) {
+            match action {
+                ShortcutAction::ToggleSidebar => {
+                    return self.dispatch_action(
+                        SidebarAction::ToggleSidebar {
+                            window_id: self.tmux_pane_id.clone(),
+                            mode: SidebarToggleMode::Toggle,
+                        },
+                        client,
+                    );
+                }
+                ShortcutAction::FocusRight => {
+                    return self.dispatch_action(
+                        SidebarAction::FocusLastChatPane {
+                            window_id: self.tmux_pane_id.clone(),
+                        },
+                        client,
+                    );
+                }
+                ShortcutAction::OpenTree => {
+                    return self.dispatch_action(SidebarAction::OpenTree, client);
+                }
+                ShortcutAction::OpenThreads => {
+                    return self.dispatch_action(SidebarAction::OpenThreads, client);
+                }
+                ShortcutAction::ToggleSideChat => {
+                    return self.dispatch_action(SidebarAction::ToggleSideChat, client);
+                }
+                ShortcutAction::NewSideChat => {
+                    return self.dispatch_action(SidebarAction::NewSideChat, client);
+                }
+                ShortcutAction::FocusLeft => return Ok(()),
+            }
+        }
+
         match key.code {
-            KeyCode::Char('q') if !ctrl => {
+            KeyCode::Char('c' | 'd')
+                if ctrl && !alt && !key.modifiers.contains(KeyModifiers::SUPER) =>
+            {
                 self.should_quit = true;
             }
-            KeyCode::Char('c' | 'd') if ctrl => {
+            KeyCode::Char('q') if !has_mod => {
                 self.should_quit = true;
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            KeyCode::Char('j') | KeyCode::Down if !has_mod => {
                 self.move_selection(1);
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Char('k') | KeyCode::Up if !has_mod => {
                 self.move_selection(-1);
             }
-            KeyCode::Char('/') => {
+            KeyCode::Char('/') if !has_mod => {
+                if !self.is_filtering() {
+                    self.pre_search_selection =
+                        self.rows.get(self.selected).map(SidebarRow::identity);
+                }
                 self.filter_active = true;
             }
-            KeyCode::Esc if !self.filter_query.is_empty() => {
-                self.filter_query.clear();
-                self.rebuild_rows();
+            KeyCode::Esc if !has_mod && !self.filter_query.is_empty() => {
+                self.clear_filter();
             }
-            KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Left | KeyCode::Char('h') if !has_mod => {
                 self.collapse_selected();
             }
-            KeyCode::Right | KeyCode::Char('l') => {
+            KeyCode::Right | KeyCode::Char('l') if !has_mod => {
                 self.expand_selected();
             }
-            KeyCode::Char(' ') => {
+            KeyCode::Char(' ') if !has_mod => {
                 if let Some(SidebarRow::Thread { env_id, meta, .. }) = self.selected_row().cloned()
                 {
                     self.dispatch_action(
@@ -68,22 +115,35 @@ impl Sidebar {
                     )?;
                 }
             }
-            KeyCode::Enter => match self.selected_row().cloned() {
+            KeyCode::Enter if !has_mod => match self.selected_row().cloned() {
                 Some(SidebarRow::Thread { env_id, meta, .. }) => {
-                    self.dispatch_action(
+                    let action = if meta.is_side_chat()
+                        && let Some(parent_id) = meta.effective_parent_id()
+                    {
+                        SidebarAction::OpenWithSideChat {
+                            env_id,
+                            parent_thread_id: parent_id.to_owned(),
+                            side_chat_id: meta.thread_id,
+                        }
+                    } else {
                         SidebarAction::Open {
                             env_id,
                             thread_id: meta.thread_id,
-                        },
-                        client,
-                    )?;
+                        }
+                    };
+                    self.dispatch_action(action, client)?;
                 }
-                Some(SidebarRow::Project { project_id, .. }) => {
-                    self.toggle_project_collapse(&project_id);
+                Some(SidebarRow::Section {
+                    env_id, section, ..
+                }) => self.toggle_section(&env_id, section),
+                Some(SidebarRow::Project {
+                    env_id, project_id, ..
+                }) => {
+                    self.toggle_project_collapse(&env_id, &project_id);
                 }
                 _ => {}
             },
-            KeyCode::Char('v') => {
+            KeyCode::Char('v') if !has_mod => {
                 if let Some(SidebarRow::Thread { env_id, meta, .. }) = self.selected_row().cloned()
                 {
                     self.dispatch_action(
@@ -96,7 +156,7 @@ impl Sidebar {
                     )?;
                 }
             }
-            KeyCode::Char('s') => {
+            KeyCode::Char('s') if !has_mod => {
                 if let Some(SidebarRow::Thread { env_id, meta, .. }) = self.selected_row().cloned()
                 {
                     self.dispatch_action(
@@ -109,7 +169,7 @@ impl Sidebar {
                     )?;
                 }
             }
-            KeyCode::Char('w') => {
+            KeyCode::Char('w') if !has_mod => {
                 if let Some(SidebarRow::Thread { env_id, meta, .. }) = self.selected_row().cloned()
                 {
                     self.dispatch_action(
@@ -121,19 +181,19 @@ impl Sidebar {
                     )?;
                 }
             }
-            KeyCode::Char('n') => {
+            KeyCode::Char('n') if !has_mod => {
                 if let Some((env_id, project_id)) = self.selected_env_and_project() {
                     self.dispatch_action(SidebarAction::NewThread { env_id, project_id }, client)?;
                 }
             }
-            KeyCode::Char('b') => {
+            KeyCode::Char('b') if !has_mod => {
                 let current_thread_id = self
                     .selected_row()
                     .and_then(SidebarRow::thread_id)
                     .map(str::to_owned);
                 self.dispatch_action(SidebarAction::NextBlocked { current_thread_id }, client)?;
             }
-            KeyCode::Char('t') => {
+            KeyCode::Char('t') if !has_mod => {
                 if let Some(SidebarRow::Thread { env_id, meta, .. }) = self.selected_row().cloned()
                 {
                     self.dispatch_action(
@@ -145,7 +205,7 @@ impl Sidebar {
                     )?;
                 }
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r') if !has_mod => {
                 if let Some(SidebarRow::Thread { env_id, meta, .. }) = self.selected_row().cloned()
                 {
                     self.modal = Some(Modal::RenameThread(RenameThreadModal::new(
@@ -155,7 +215,7 @@ impl Sidebar {
                     )));
                 }
             }
-            KeyCode::Char('x') => {
+            KeyCode::Char('x') if !has_mod => {
                 if let Some(SidebarRow::Thread { env_id, meta, .. }) = self.selected_row().cloned()
                 {
                     match client.request(HubRequest::CheckShellJobs {
@@ -190,12 +250,13 @@ impl Sidebar {
     fn handle_filter_key(&mut self, key: KeyEvent) -> Result<(), String> {
         match key.code {
             KeyCode::Esc => {
-                self.filter_active = false;
-                self.filter_query.clear();
-                self.rebuild_rows();
+                self.clear_filter();
             }
             KeyCode::Enter => {
                 self.filter_active = false;
+                if !self.is_filtering() {
+                    self.pre_search_selection = None;
+                }
             }
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
@@ -221,8 +282,28 @@ impl Sidebar {
         mouse: MouseEvent,
         client: &mut dyn HubClient,
     ) -> Result<(), String> {
+        let _ = self.handle_mouse_impl(mouse, client, true)?;
+        Ok(())
+    }
+
+    /// Handles a mouse event inside a host overlay without dispatching `Open`/`OpenWithSideChat`,
+    /// returning the double-clicked thread row so the host can dismiss and focus directly like `Enter`.
+    pub fn handle_overlay_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        client: &mut dyn HubClient,
+    ) -> Result<Option<SidebarRow>, String> {
+        self.handle_mouse_impl(mouse, client, false)
+    }
+
+    fn handle_mouse_impl(
+        &mut self,
+        mouse: MouseEvent,
+        client: &mut dyn HubClient,
+        dispatch_open: bool,
+    ) -> Result<Option<SidebarRow>, String> {
         if !self.mouse_enabled {
-            return Ok(());
+            return Ok(None);
         }
         if let Some(modal) = &mut self.modal {
             let area = if self.last_area.width > 0 && self.last_area.height > 0 {
@@ -238,7 +319,7 @@ impl Sidebar {
                 }
                 ModalOutcome::Continue => {}
             }
-            return Ok(());
+            return Ok(None);
         }
 
         match mouse.kind {
@@ -246,42 +327,62 @@ impl Sidebar {
             MouseEventKind::ScrollDown => self.move_selection(1),
             MouseEventKind::Down(MouseButton::Left) => {
                 if !rect_contains(self.list_area, mouse.column, mouse.row) {
-                    return Ok(());
+                    return Ok(None);
                 }
                 let rel_row = (mouse.row - self.list_area.y) as usize;
                 let idx = self.scroll_offset + rel_row;
                 if idx >= self.rows.len() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 self.selected = idx;
 
-                let is_double = self.last_click.is_some_and(|(prev_idx, at)| {
-                    prev_idx == idx && at.elapsed() <= DOUBLE_CLICK_WINDOW
+                let row = self.rows[idx].clone();
+                let identity = row.identity();
+                let is_double = self.last_click.take().is_some_and(|(previous, at)| {
+                    previous == identity && at.elapsed() <= DOUBLE_CLICK_WINDOW
                 });
-                self.last_click = Some((idx, Instant::now()));
-
-                match self.rows[idx].clone() {
-                    SidebarRow::Project { project_id, .. } => {
-                        self.toggle_project_collapse(&project_id);
+                match row {
+                    SidebarRow::Section {
+                        env_id, section, ..
+                    } => self.toggle_section(&env_id, section),
+                    SidebarRow::Project {
+                        env_id, project_id, ..
+                    } => {
+                        self.toggle_project_collapse(&env_id, &project_id);
                     }
                     SidebarRow::Thread {
                         env_id,
+                        section,
                         meta,
                         depth,
                         has_children,
                         ..
                     } => {
-                        let chevron_x = self.list_area.x + (depth * 2) as u16;
-                        if has_children && mouse.column <= chevron_x.saturating_add(2) {
+                        let chevron_x =
+                            self.list_area.x + thread_indent_cols(section, depth) as u16;
+                        if has_children && mouse.column <= chevron_x.saturating_add(1) {
                             self.toggle_thread_expand(&meta.thread_id);
                         } else if is_double {
-                            self.dispatch_action(
+                            if !dispatch_open {
+                                return Ok(Some(self.rows[idx].clone()));
+                            }
+                            let action = if meta.is_side_chat()
+                                && let Some(parent_id) = meta.effective_parent_id()
+                            {
+                                SidebarAction::OpenWithSideChat {
+                                    env_id,
+                                    parent_thread_id: parent_id.to_owned(),
+                                    side_chat_id: meta.thread_id,
+                                }
+                            } else {
                                 SidebarAction::Open {
                                     env_id,
                                     thread_id: meta.thread_id,
-                                },
-                                client,
-                            )?;
+                                }
+                            };
+                            self.dispatch_action(action, client)?;
+                        } else {
+                            self.last_click = Some((identity, Instant::now()));
                         }
                     }
                     _ => {}
@@ -289,7 +390,7 @@ impl Sidebar {
             }
             _ => {}
         }
-        Ok(())
+        Ok(None)
     }
 
     fn dispatch_action(
@@ -303,6 +404,9 @@ impl Sidebar {
                 expand_ancestors,
                 ..
             } => {
+                self.filter_active = false;
+                self.filter_query.clear();
+                self.pre_search_selection = None;
                 self.expand_ancestors(&expand_ancestors);
                 self.select_thread(&thread_id);
             }
@@ -373,14 +477,30 @@ impl Sidebar {
         self.selected = next;
     }
 
-    fn toggle_project_collapse(&mut self, project_id: &str) {
-        if !self.collapsed_projects.remove(project_id) {
-            self.collapsed_projects.insert(project_id.to_owned());
+    fn toggle_section(&mut self, env_id: &str, section: SidebarSection) {
+        if self.is_filtering() {
+            return;
+        }
+        let collapsed = self.is_section_collapsed(env_id, section);
+        self.set_section_collapsed(env_id, section, !collapsed);
+        self.rebuild_rows();
+    }
+
+    fn toggle_project_collapse(&mut self, env_id: &str, project_id: &str) {
+        if self.is_filtering() {
+            return;
+        }
+        let key = (env_id.to_owned(), project_id.to_owned());
+        if !self.collapsed_projects.remove(&key) {
+            self.collapsed_projects.insert(key);
         }
         self.rebuild_rows();
     }
 
     fn toggle_thread_expand(&mut self, thread_id: &str) {
+        if self.is_filtering() {
+            return;
+        }
         if !self.expanded_threads.remove(thread_id) {
             self.expanded_threads.insert(thread_id.to_owned());
         }
@@ -388,16 +508,48 @@ impl Sidebar {
     }
 
     fn collapse_selected(&mut self) {
+        if self.is_filtering() {
+            return;
+        }
         match self.selected_row().cloned() {
+            Some(SidebarRow::Section {
+                env_id,
+                section,
+                collapsed: false,
+                ..
+            }) => {
+                self.set_section_collapsed(&env_id, section, true);
+                self.rebuild_rows();
+            }
             Some(SidebarRow::Project {
+                env_id,
                 project_id,
                 collapsed,
                 ..
-            }) if !collapsed => {
-                self.collapsed_projects.insert(project_id);
-                self.rebuild_rows();
+            }) => {
+                if !collapsed {
+                    self.collapsed_projects.insert((env_id, project_id));
+                    self.rebuild_rows();
+                } else {
+                    self.set_section_collapsed(&env_id, SidebarSection::Running, true);
+                    self.rebuild_rows();
+                    if let Some(pos) = self.rows.iter().position(|r| {
+                        matches!(
+                            r,
+                            SidebarRow::Section {
+                                env_id: e,
+                                section: SidebarSection::Running,
+                                ..
+                            } if e == &env_id
+                        )
+                    }) {
+                        self.selected = pos;
+                    }
+                }
             }
             Some(SidebarRow::Thread {
+                env_id,
+                section,
                 meta,
                 has_children,
                 expanded,
@@ -407,15 +559,33 @@ impl Sidebar {
                 if has_children && expanded {
                     self.expanded_threads.remove(&meta.thread_id);
                     self.rebuild_rows();
-                } else if let Some(parent_id) = meta.parent_thread_id {
+                } else if let Some(parent_id) = meta.effective_parent_id() {
+                    let parent_id = parent_id.to_owned();
                     self.expanded_threads.remove(&parent_id);
                     self.rebuild_rows();
-                    self.select_thread(&parent_id);
-                } else {
-                    self.collapsed_projects.insert(project_id.clone());
+                    self.select_thread_if_visible(&parent_id);
+                } else if section == SidebarSection::Running {
+                    self.collapsed_projects
+                        .insert((env_id.clone(), project_id.clone()));
                     self.rebuild_rows();
                     if let Some(pos) = self.rows.iter().position(|r| {
-                        matches!(r, SidebarRow::Project { project_id: pid, .. } if pid == &project_id)
+                        matches!(
+                            r,
+                            SidebarRow::Project { env_id: e, project_id: pid, .. }
+                            if e == &env_id && pid == &project_id
+                        )
+                    }) {
+                        self.selected = pos;
+                    }
+                } else {
+                    self.set_section_collapsed(&env_id, section, true);
+                    self.rebuild_rows();
+                    if let Some(pos) = self.rows.iter().position(|r| {
+                        matches!(
+                            r,
+                            SidebarRow::Section { env_id: e, section: s, .. }
+                            if e == &env_id && s == &section
+                        )
                     }) {
                         self.selected = pos;
                     }
@@ -426,43 +596,39 @@ impl Sidebar {
     }
 
     fn expand_selected(&mut self) {
+        if self.is_filtering() {
+            return;
+        }
         match self.selected_row().cloned() {
-            Some(SidebarRow::Project {
-                project_id,
-                collapsed,
+            Some(SidebarRow::Section {
+                env_id,
+                section,
+                collapsed: true,
                 ..
-            }) if collapsed => {
-                self.collapsed_projects.remove(&project_id);
+            }) => {
+                self.set_section_collapsed(&env_id, section, false);
+                self.rebuild_rows();
+            }
+            Some(SidebarRow::Project {
+                env_id,
+                project_id,
+                collapsed: true,
+                ..
+            }) => {
+                self.collapsed_projects.remove(&(env_id, project_id));
                 self.rebuild_rows();
             }
             Some(SidebarRow::Thread {
                 meta,
-                has_children,
-                expanded,
+                has_children: true,
+                expanded: false,
                 ..
-            }) if has_children && !expanded => {
+            }) => {
                 self.expanded_threads.insert(meta.thread_id);
                 self.rebuild_rows();
             }
             _ => {}
         }
-    }
-
-    fn selected_env_and_project(&self) -> Option<(String, String)> {
-        if let Some(row) = self.selected_row() {
-            if let (Some(env_id), Some(proj_id)) = (row.env_id(), row.project_id()) {
-                return Some((env_id.to_owned(), proj_id.to_owned()));
-            }
-            if let Some(env_id) = row.env_id()
-                && let Some(proj) = self.snapshot.projects.iter().find(|p| p.env_id == env_id)
-            {
-                return Some((proj.env_id.clone(), proj.id.clone()));
-            }
-        }
-        self.snapshot
-            .projects
-            .first()
-            .map(|p| (p.env_id.clone(), p.id.clone()))
     }
 }
 

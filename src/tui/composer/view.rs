@@ -122,7 +122,7 @@ impl ComposerState {
     ) -> u16 {
         let popup = self.build_popup(project_open, files, skills);
         let queue_h = u16::from(!queued.is_empty());
-        let pills_h = u16::from(self.new_thread_mode);
+        let pills_h = if self.new_thread_mode { 2u16 } else { 0u16 };
         let edit_banner_h = u16::from(self.editing_queued_id.is_some());
         let editor_h = self.composer.visual_lines(width.saturating_sub(4));
         let _ = project_root;
@@ -149,7 +149,7 @@ impl ComposerState {
         let popup = self.build_popup(project_open, files, skills);
         let queue_h = u16::from(!queued.is_empty());
         let edit_h = u16::from(self.editing_queued_id.is_some());
-        let pills_h = u16::from(self.new_thread_mode);
+        let pills_h = if self.new_thread_mode { 2u16 } else { 0u16 };
         let popup_h = popup.row_count() as u16;
         let hint_h = 1u16;
 
@@ -195,7 +195,11 @@ impl ComposerState {
             theme.border()
         };
         let title = if self.new_thread_mode {
-            " New Thread Composer "
+            if self.new_options.is_side_chat {
+                " New Side Chat Composer "
+            } else {
+                " New Chat Composer "
+            }
         } else if self.editing_queued_id.is_some() {
             " Edit Queued Follow-up "
         } else {
@@ -223,13 +227,27 @@ impl ComposerState {
             popup.render(popup_area, frame, theme);
         }
 
+        let s = &self.shortcuts;
         let hint = if self.new_thread_mode {
-            "Enter create thread · Shift+Tab pills · Alt+w worktree · Alt+m model · Ctrl+P palette"
+            if self.new_options.is_side_chat {
+                format!(
+                    "Enter start Side chat · Shift+Tab model/reasoning · {} parent · {} hide",
+                    s.focus_left, s.side_chat
+                )
+            } else {
+                format!(
+                    "Enter start chat · Shift+Tab selectors · {} sidebar · {} side · {} tree",
+                    s.sidebar, s.side_chat, s.tree
+                )
+            }
         } else {
-            "Enter send · Shift/Alt+Enter newline · / cmd · @ file · $ skill · PgUp scroll · Ctrl+P palette"
+            format!(
+                "Enter send · {} sidebar · {} side · {} new side · {} threads · {} tree",
+                s.sidebar, s.side_chat, s.new_side_chat, s.threads, s.tree
+            )
         };
         frame.render_widget(
-            Paragraph::new(truncate_to_width(hint, hint_area.width as usize)).style(theme.dim()),
+            Paragraph::new(truncate_to_width(&hint, hint_area.width as usize)).style(theme.dim()),
             hint_area,
         );
     }
@@ -377,6 +395,45 @@ impl ComposerState {
         let pill2 = format!("[{runtime_text}]");
         let pill3 = format!("[{interaction_text}]");
 
+        let project_text = self
+            .new_options
+            .project_label
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(one_line)
+            .unwrap_or_else(|| "Select project".to_owned());
+        let project_prefix = if self.new_options.is_side_chat {
+            "parent"
+        } else {
+            "project"
+        };
+        let pill4 = format!("[{project_prefix}: {project_text}]");
+
+        let reasoning_val = self
+            .new_options
+            .model
+            .as_ref()
+            .and_then(|sel| {
+                sel.options
+                    .get("reasoningEffort")
+                    .or_else(|| sel.options.get("reasoning"))
+                    .cloned()
+            })
+            .unwrap_or_else(|| "default".to_owned());
+        let pill5 = format!("[reasoning: {}]", one_line(&reasoning_val));
+
+        let branch_val = match &self.new_options.workspace {
+            WorkspaceTarget::NewWorktree { base_ref, .. } => one_line(base_ref),
+            WorkspaceTarget::CurrentCheckout => self
+                .new_options
+                .branch
+                .as_deref()
+                .filter(|b| !b.is_empty())
+                .map(one_line)
+                .unwrap_or_else(|| "current".to_owned()),
+        };
+        let pill6 = format!("[branch: {branch_val}]");
+
         let style_for = |idx: usize, active_style: Style| -> Style {
             if focused_pill == Some(idx) {
                 theme.selected()
@@ -385,31 +442,33 @@ impl ComposerState {
             }
         };
 
-        let mut x = area.x;
+        let row0_y = area.y;
+        let row1_y = area.y.saturating_add(1);
         let max_x = area.x + area.width;
-        let record_rect = |x: &mut u16, label: &str| -> Rect {
+        let mut x0 = area.x;
+        let record_at = |x: &mut u16, y: u16, label: &str| -> Rect {
             let w = display_width(label) as u16;
-            let rect = Rect::new(*x, area.y, w.min(max_x.saturating_sub(*x)), 1);
+            let rect = Rect::new(*x, y, w.min(max_x.saturating_sub(*x)), 1);
             *x = x.saturating_add(w);
             rect
         };
 
-        // `[checkout | +worktree ...]`
+        // Row 0: `[checkout | +worktree ...] [model] [runtime] [interaction]` (preserves indices 0..=3)
         let open_bracket = "[";
         let sep = " | ";
         let close_bracket = "] ";
-        let _ = record_rect(&mut x, open_bracket);
-        self.pill_hitboxes.checkout_half = record_rect(&mut x, checkout_part);
-        let _ = record_rect(&mut x, sep);
-        self.pill_hitboxes.worktree_half = record_rect(&mut x, &worktree_part);
-        let _ = record_rect(&mut x, close_bracket);
-        self.pill_hitboxes.model = record_rect(&mut x, &pill1);
-        x = x.saturating_add(1);
-        self.pill_hitboxes.runtime = record_rect(&mut x, &pill2);
-        x = x.saturating_add(1);
-        self.pill_hitboxes.interaction = record_rect(&mut x, &pill3);
+        let _ = record_at(&mut x0, row0_y, open_bracket);
+        self.pill_hitboxes.checkout_half = record_at(&mut x0, row0_y, checkout_part);
+        let _ = record_at(&mut x0, row0_y, sep);
+        self.pill_hitboxes.worktree_half = record_at(&mut x0, row0_y, &worktree_part);
+        let _ = record_at(&mut x0, row0_y, close_bracket);
+        self.pill_hitboxes.model = record_at(&mut x0, row0_y, &pill1);
+        x0 = x0.saturating_add(1);
+        self.pill_hitboxes.runtime = record_at(&mut x0, row0_y, &pill2);
+        x0 = x0.saturating_add(1);
+        self.pill_hitboxes.interaction = record_at(&mut x0, row0_y, &pill3);
 
-        let line = Line::from(vec![
+        let line0 = Line::from(vec![
             Span::styled(open_bracket, theme.border()),
             Span::styled(checkout_part, checkout_style),
             Span::styled(sep, theme.border()),
@@ -421,6 +480,33 @@ impl ComposerState {
             Span::raw(" "),
             Span::styled(pill3, style_for(3, theme.dim())),
         ]);
-        frame.render_widget(Paragraph::new(line), area);
+
+        if area.height >= 2 {
+            // Row 1: `[project: ...] [reasoning: ...] [branch: ...]` (indices 4..=6)
+            let mut x1 = area.x;
+            self.pill_hitboxes.project = record_at(&mut x1, row1_y, &pill4);
+            x1 = x1.saturating_add(1);
+            self.pill_hitboxes.reasoning = record_at(&mut x1, row1_y, &pill5);
+            x1 = x1.saturating_add(1);
+            self.pill_hitboxes.branch = record_at(&mut x1, row1_y, &pill6);
+            let inherited_style = if self.new_options.is_side_chat {
+                theme.dim()
+            } else {
+                theme.accent()
+            };
+            let line1 = Line::from(vec![
+                Span::styled(pill4, style_for(4, inherited_style)),
+                Span::raw(" "),
+                Span::styled(pill5, style_for(5, theme.accent())),
+                Span::raw(" "),
+                Span::styled(pill6, style_for(6, inherited_style)),
+            ]);
+            frame.render_widget(Paragraph::new(vec![line0, line1]), area);
+        } else {
+            self.pill_hitboxes.project = Rect::default();
+            self.pill_hitboxes.reasoning = Rect::default();
+            self.pill_hitboxes.branch = Rect::default();
+            frame.render_widget(Paragraph::new(line0), area);
+        }
     }
 }

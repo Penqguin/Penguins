@@ -293,11 +293,15 @@ impl ComposerState {
 
     pub fn enter_new_thread_mode(&mut self, defaults: NewThreadOptions) {
         self.new_thread_mode = true;
+        let is_side = defaults.is_side_chat;
         self.new_options = defaults;
         self.editing_queued_id = None;
         self.saved_draft_during_queue_edit = None;
-        self.composer
-            .set_placeholder("Start a new thread… (Shift+Tab configures pills)");
+        self.composer.set_placeholder(if is_side {
+            "Start a Side chat… (Shift+Tab configures model/reasoning)"
+        } else {
+            "Start a new chat… (Shift+Tab configures selectors)"
+        });
     }
 
     pub fn exit_new_thread_mode(&mut self) {
@@ -361,17 +365,15 @@ impl ComposerState {
             self.ctrl_c_armed = None;
         }
 
-        // Global composer shortcuts
+        // Global composer shortcuts (navigation chords are matched via CompiledShortcuts).
         if ctrl {
             match key.code {
                 KeyCode::Char('p') => return ComposerAction::OpenPalette,
-                KeyCode::Char('t') if project_open => return ComposerAction::OpenThreads,
                 KeyCode::Char('o') if project_open => return ComposerAction::OpenActivity,
                 KeyCode::Char('q') if !queued.is_empty() => {
                     self.focus = ComposerFocus::Queue(0);
                     return ComposerAction::None;
                 }
-                KeyCode::Char('g') => return ComposerAction::FocusTranscript,
                 KeyCode::Char('d') if self.composer.is_empty() => return ComposerAction::Quit,
                 KeyCode::Char('j') => {
                     self.focus = ComposerFocus::Input;
@@ -449,35 +451,52 @@ impl ComposerState {
         }
     }
 
+    fn reset_to_current_checkout(&mut self) {
+        if matches!(
+            self.new_options.workspace,
+            WorkspaceTarget::NewWorktree { .. }
+        ) {
+            self.new_options.branch = None;
+        }
+        self.new_options.workspace = WorkspaceTarget::CurrentCheckout;
+    }
+
     fn handle_pills_key(&mut self, key: KeyEvent, idx: usize) -> ComposerAction {
+        const PILL_COUNT: usize = 7;
         match key.code {
             KeyCode::Esc | KeyCode::Down | KeyCode::Tab => {
                 self.focus = ComposerFocus::Input;
                 ComposerAction::None
             }
             KeyCode::Left | KeyCode::Char('h') => {
-                self.focus = ComposerFocus::Pills(if idx == 0 { 3 } else { idx - 1 });
+                self.focus = ComposerFocus::Pills(if idx == 0 { PILL_COUNT - 1 } else { idx - 1 });
                 ComposerAction::None
             }
             KeyCode::Right | KeyCode::Char('l') => {
-                self.focus = ComposerFocus::Pills((idx + 1) % 4);
+                self.focus = ComposerFocus::Pills((idx + 1) % PILL_COUNT);
                 ComposerAction::None
             }
-            KeyCode::Backspace | KeyCode::Char('c') if idx == 0 => {
-                self.new_options.workspace = WorkspaceTarget::CurrentCheckout;
+            KeyCode::Backspace | KeyCode::Char('c')
+                if idx == 0 && !self.new_options.is_side_chat =>
+            {
+                self.reset_to_current_checkout();
                 ComposerAction::None
             }
             KeyCode::Enter | KeyCode::Char(' ') => match idx {
-                0 => ComposerAction::OpenWorktreePicker,
+                0 if !self.new_options.is_side_chat => ComposerAction::OpenWorktreePicker,
                 1 => ComposerAction::OpenModelPicker,
                 2 => {
                     self.new_options.runtime_mode = self.new_options.runtime_mode.next();
                     ComposerAction::None
                 }
-                _ => {
+                3 => {
                     self.new_options.interaction_mode = self.new_options.interaction_mode.toggle();
                     ComposerAction::None
                 }
+                4 if !self.new_options.is_side_chat => ComposerAction::OpenProjectPicker,
+                5 => ComposerAction::CycleReasoning,
+                6 if !self.new_options.is_side_chat => ComposerAction::OpenBranchPicker,
+                _ => ComposerAction::None,
             },
             _ => ComposerAction::None,
         }
@@ -783,12 +802,16 @@ impl ComposerState {
         }
 
         if self.new_thread_mode {
-            if rect_contains(self.pill_hitboxes.checkout_half, col, row) {
-                self.new_options.workspace = WorkspaceTarget::CurrentCheckout;
+            if !self.new_options.is_side_chat
+                && rect_contains(self.pill_hitboxes.checkout_half, col, row)
+            {
+                self.reset_to_current_checkout();
                 self.focus = ComposerFocus::Pills(0);
                 return ComposerAction::None;
             }
-            if rect_contains(self.pill_hitboxes.worktree_half, col, row) {
+            if !self.new_options.is_side_chat
+                && rect_contains(self.pill_hitboxes.worktree_half, col, row)
+            {
                 self.focus = ComposerFocus::Pills(0);
                 return ComposerAction::OpenWorktreePicker;
             }
@@ -805,6 +828,20 @@ impl ComposerState {
                 self.focus = ComposerFocus::Pills(3);
                 self.new_options.interaction_mode = self.new_options.interaction_mode.toggle();
                 return ComposerAction::None;
+            }
+            if !self.new_options.is_side_chat && rect_contains(self.pill_hitboxes.project, col, row)
+            {
+                self.focus = ComposerFocus::Pills(4);
+                return ComposerAction::OpenProjectPicker;
+            }
+            if rect_contains(self.pill_hitboxes.reasoning, col, row) {
+                self.focus = ComposerFocus::Pills(5);
+                return ComposerAction::CycleReasoning;
+            }
+            if !self.new_options.is_side_chat && rect_contains(self.pill_hitboxes.branch, col, row)
+            {
+                self.focus = ComposerFocus::Pills(6);
+                return ComposerAction::OpenBranchPicker;
             }
         }
 

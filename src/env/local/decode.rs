@@ -176,8 +176,30 @@ pub(super) fn parse_shell(env_id: &str, frame: &Value) -> Result<ShellSnapshot, 
     })
 }
 
+fn parse_lineage(v: &Value) -> (Option<String>, ThreadLineage) {
+    let raw = &v["lineage"];
+    let parent_from_lineage = raw["parentThreadId"].as_str().map(str::to_owned);
+    let legacy_parent = v["parentThreadId"].as_str().map(str::to_owned);
+    let delegated_parent = v["delegatedFrom"]["threadId"].as_str().map(str::to_owned);
+    let parent_thread_id = parent_from_lineage
+        .clone()
+        .or(legacy_parent)
+        .or(delegated_parent);
+    let side_chat = raw["sideChat"] == true && parent_thread_id.is_some();
+    let lineage = ThreadLineage {
+        parent_thread_id: parent_thread_id.clone(),
+        root_thread_id: raw["rootThreadId"].as_str().map(str::to_owned),
+        relationship_to_parent: raw["relationshipToParent"].as_str().map(str::to_owned),
+        side_chat,
+        workflow_step: raw["workflowStep"] == true,
+        creation_source: v["creationSource"].as_str().map(str::to_owned),
+    };
+    (parent_thread_id, lineage)
+}
+
 fn parse_meta(env_id: &str, v: &Value) -> ThreadMeta {
     let model = &v["modelSelection"];
+    let (parent_thread_id, lineage) = parse_lineage(v);
     let options = model["options"]
         .as_object()
         .map(|obj| {
@@ -202,7 +224,8 @@ fn parse_meta(env_id: &str, v: &Value) -> ThreadMeta {
         title: v["title"].as_str().unwrap_or("Untitled").into(),
         status: v["status"].as_str().unwrap_or("idle").into(),
         active_run_id: v["activeRunId"].as_str().map(str::to_owned),
-        parent_thread_id: v["parentThreadId"].as_str().map(str::to_owned),
+        parent_thread_id,
+        lineage,
         worktree_path: v["workspacePath"]
             .as_str()
             .or_else(|| v["worktreePath"].as_str())
@@ -220,6 +243,7 @@ fn parse_meta(env_id: &str, v: &Value) -> ThreadMeta {
         interaction_mode: InteractionMode::from_t3_str(
             v["interactionMode"].as_str().unwrap_or("default"),
         ),
+        settled: v["settledOverride"] == "settled",
         updated_at: v["updatedAt"].as_str().map(str::to_owned),
     }
 }

@@ -51,6 +51,11 @@ pub(super) fn is_snapshot_for(key: &str, item: &Value) -> bool {
         return false;
     }
     if key == SHELL_SUB_KEY {
+        // T3 also labels repository-identity patches as snapshots. Their empty
+        // thread list is not authoritative. Penguins doesn't consume identity metadata.
+        if item.get("resolvedRepositoryIdentityRoots").is_some() {
+            return false;
+        }
         [&item["snapshot"], &item["projection"]]
             .into_iter()
             .find(|projection| projection.is_object())
@@ -348,6 +353,14 @@ mod tests {
     use serde_json::json;
     use std::net::TcpListener;
     use tungstenite::accept;
+
+    #[test]
+    fn empty_shell_is_authoritative_unless_it_only_resolves_repository_identity() {
+        let mut item = json!({"kind":"snapshot","snapshot":{"projects":[],"threads":[]}});
+        assert!(is_snapshot_for(SHELL_SUB_KEY, &item));
+        item["resolvedRepositoryIdentityRoots"] = json!(["/repo"]);
+        assert!(!is_snapshot_for(SHELL_SUB_KEY, &item));
+    }
 
     #[test]
     fn a_snapshot_wait_deadline_leaves_the_durable_stream_live() {

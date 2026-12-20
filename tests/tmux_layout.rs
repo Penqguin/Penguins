@@ -20,9 +20,26 @@ impl TmuxRunner for FakeTmux {
             .push(args.iter().map(|s| s.to_string()).collect());
         let stdout = match args.first().copied() {
             Some("new-session" | "new-window" | "split-window") if args.contains(&"-P") => {
-                "%42".to_owned()
+                if args.iter().any(|s| s.contains("#{window_id}")) {
+                    "@7\t%42".to_owned()
+                } else {
+                    "%42".to_owned()
+                }
             }
-            Some("list-windows") => self.promoted_threads.lock().unwrap().join("\n"),
+            Some("list-windows") => {
+                if args.iter().any(|s| s.contains("#{window_id}")) {
+                    self.promoted_threads
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tid)| format!("@{}\t{tid}", i + 10))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    self.promoted_threads.lock().unwrap().join("\n")
+                }
+            }
             Some("list-panes") => self.panes_stdout.lock().unwrap().clone(),
             _ => String::new(),
         };
@@ -125,8 +142,7 @@ fn active_shell_jobs_ignore_penguins_and_idle_shells_but_flag_cargo_and_ssh() {
     assert_eq!(jobs, vec!["cargo", "ssh"]);
     let calls = tmux.calls.lock().unwrap();
     assert!(calls.iter().any(|c| {
-        c.first().map(String::as_str) == Some("list-panes")
-            && c.iter().any(|s| s == "=penguins:=thread-t1")
+        c.first().map(String::as_str) == Some("list-panes") && c.iter().any(|s| s == "@10")
     }));
 }
 
@@ -137,6 +153,7 @@ fn window_and_pane_operations_use_exact_session_and_window_targets() {
     layout
         .promote_thread(
             "t1",
+            "thread-1",
             &PathBuf::from("/tmp"),
             "penguins __sidebar",
             "penguins __thread",
@@ -160,8 +177,7 @@ fn window_and_pane_operations_use_exact_session_and_window_targets() {
         c.first().map(String::as_str) == Some("select-pane") && c.iter().any(|s| s == "=penguins:")
     }));
     assert!(calls.iter().any(|c| {
-        c.first().map(String::as_str) == Some("kill-window")
-            && c.iter().any(|s| s == "=penguins:=thread-t1")
+        c.first().map(String::as_str) == Some("kill-window") && c.iter().any(|s| s == "@10")
     }));
 }
 

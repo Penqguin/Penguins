@@ -9,6 +9,9 @@ pub enum Command {
     Help,
     Threads,
     Thread,
+    Tree,
+    Sidebar,
+    Side,
     New,
     Project,
     AddProject,
@@ -52,6 +55,27 @@ const DEFINITIONS: &[Definition] = &[
         aliases: &["/resume"],
         argument: ArgSpec::None,
         help: "Browse and switch threads in the current project",
+    },
+    Definition {
+        command: Command::Tree,
+        name: "/tree",
+        aliases: &[],
+        argument: ArgSpec::None,
+        help: "Open full-screen searchable thread, Side chat, and subagent tree",
+    },
+    Definition {
+        command: Command::Sidebar,
+        name: "/sidebar",
+        aliases: &[],
+        argument: ArgSpec::Optional("[show|hide|toggle]"),
+        help: "Toggle or recover this window's left Sidebar",
+    },
+    Definition {
+        command: Command::Side,
+        name: "/side",
+        aliases: &[],
+        argument: ArgSpec::Optional("[new|show|hide|width <n>]"),
+        help: "Toggle, create, or resize the right Side chat sidebar",
     },
     Definition {
         command: Command::Thread,
@@ -159,6 +183,9 @@ impl Command {
                 self,
                 Self::Project
                     | Self::AddProject
+                    | Self::Sidebar
+                    | Self::Side
+                    | Self::Tree
                     | Self::Status
                     | Self::Clear
                     | Self::Help
@@ -248,7 +275,7 @@ pub fn help_entries() -> Vec<(String, &'static str)> {
 
 pub fn help() -> String {
     let mut help = String::from(
-        "Enter sends · Shift/Alt+Enter newline · / commands · $ skills · @ files · Ctrl+T threads · Ctrl+O activity · Ctrl+D exit",
+        "Enter sends · Shift/Alt+Enter newline · Ctrl+S sidebar · Ctrl+G side · Alt+N new side · Ctrl+F threads · Ctrl+T tree · Alt+←/→ chat areas · Ctrl+D exit",
     );
     for entry in DEFINITIONS {
         help.push_str(&format!("\n{:<18} {}", entry.usage(), entry.help));

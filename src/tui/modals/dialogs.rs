@@ -2,6 +2,7 @@ use super::{
     ListKeyAction, ModalOutcome, ModalResult, PaletteAction, clean_filter_text, fuzzy_rank,
     handle_filter_list_key, rect_contains,
 };
+use crate::keybindings::ShortcutsConfig;
 use crate::one_line;
 use crate::theme::{Theme, display_width, truncate_to_width};
 use ratatui::Frame;
@@ -283,7 +284,7 @@ impl ArchiveDeleteModal {
 struct PaletteEntry {
     action: PaletteAction,
     label: &'static str,
-    shortcut: &'static str,
+    shortcut: String,
 }
 
 pub struct CommandPaletteModal {
@@ -301,102 +302,99 @@ impl Default for CommandPaletteModal {
 
 impl CommandPaletteModal {
     pub fn new() -> Self {
+        Self::with_shortcuts(&ShortcutsConfig::default())
+    }
+
+    pub fn with_shortcuts(shortcuts: &ShortcutsConfig) -> Self {
+        let entry = |action, label, shortcut: &str| PaletteEntry {
+            action,
+            label,
+            shortcut: shortcut.to_owned(),
+        };
         let entries = vec![
-            PaletteEntry {
-                action: PaletteAction::NewThread,
-                label: "New thread (/new)",
-                shortcut: "/new",
-            },
-            PaletteEntry {
-                action: PaletteAction::SwitchThread,
-                label: "Switch thread",
-                shortcut: "Ctrl+T",
-            },
-            PaletteEntry {
-                action: PaletteAction::SelectModel,
-                label: "Model & provider options",
-                shortcut: "/model",
-            },
-            PaletteEntry {
-                action: PaletteAction::SelectSkill,
-                label: "Insert skill ($skill)",
-                shortcut: "/skills",
-            },
-            PaletteEntry {
-                action: PaletteAction::SwitchProject,
-                label: "Switch project",
-                shortcut: "/project",
-            },
-            PaletteEntry {
-                action: PaletteAction::RegisterCwd,
-                label: "Register current directory",
-                shortcut: "/add-project",
-            },
-            PaletteEntry {
-                action: PaletteAction::OpenShell,
-                label: "Open Companion shell",
-                shortcut: "t",
-            },
-            PaletteEntry {
-                action: PaletteAction::OpenActivitySplit,
-                label: "Open Activity split pane",
-                shortcut: "Ctrl+O",
-            },
-            PaletteEntry {
-                action: PaletteAction::RenameThread,
-                label: "Rename focused thread",
-                shortcut: "r",
-            },
-            PaletteEntry {
-                action: PaletteAction::ArchiveDeleteThread,
-                label: "Archive or delete thread",
-                shortcut: "x",
-            },
-            PaletteEntry {
-                action: PaletteAction::CopyLastReply,
-                label: "Copy last assistant reply",
-                shortcut: "y",
-            },
-            PaletteEntry {
-                action: PaletteAction::NextBlocked,
-                label: "Jump to next blocked thread",
-                shortcut: "b",
-            },
-            PaletteEntry {
-                action: PaletteAction::ReopenRequests,
-                label: "Reopen pending approval/question",
-                shortcut: "/requests",
-            },
-            PaletteEntry {
-                action: PaletteAction::ResumeQueue,
-                label: "Resume held follow-up queue",
-                shortcut: "",
-            },
-            PaletteEntry {
-                action: PaletteAction::RefreshTranscript,
-                label: "Refresh transcript",
-                shortcut: "/refresh",
-            },
-            PaletteEntry {
-                action: PaletteAction::InterruptTurn,
-                label: "Stop active turn",
-                shortcut: "/stop",
-            },
-            PaletteEntry {
-                action: PaletteAction::ToggleMouse,
-                label: "Toggle mouse capture",
-                shortcut: "",
-            },
-            PaletteEntry {
-                action: PaletteAction::ShowHelp,
-                label: "Help & keybindings",
-                shortcut: "/help",
-            },
-            PaletteEntry {
-                action: PaletteAction::Quit,
-                label: "Quit pane",
-                shortcut: "Ctrl+D",
-            },
+            entry(PaletteAction::NewThread, "New thread (/new)", "/new"),
+            entry(
+                PaletteAction::SwitchThread,
+                "Switch thread",
+                &shortcuts.threads,
+            ),
+            entry(
+                PaletteAction::OpenTree,
+                "Thread tree (Side chats & subagents)",
+                &shortcuts.tree,
+            ),
+            entry(
+                PaletteAction::ToggleSidebar,
+                "Toggle left Sidebar",
+                &shortcuts.sidebar,
+            ),
+            entry(
+                PaletteAction::ToggleSideChat,
+                "Toggle right Side chat sidebar",
+                &shortcuts.side_chat,
+            ),
+            entry(
+                PaletteAction::NewSideChat,
+                "New Side chat for focused Thread",
+                &shortcuts.new_side_chat,
+            ),
+            entry(
+                PaletteAction::SelectModel,
+                "Model & provider options",
+                "/model",
+            ),
+            entry(
+                PaletteAction::SelectSkill,
+                "Insert skill ($skill)",
+                "/skills",
+            ),
+            entry(PaletteAction::SwitchProject, "Switch project", "/project"),
+            entry(
+                PaletteAction::RegisterCwd,
+                "Register current directory",
+                "/add-project",
+            ),
+            entry(PaletteAction::OpenShell, "Open Companion shell", "t"),
+            entry(
+                PaletteAction::OpenActivitySplit,
+                "Open Activity split pane",
+                "Ctrl+O",
+            ),
+            entry(PaletteAction::RenameThread, "Rename focused thread", "r"),
+            entry(
+                PaletteAction::ArchiveDeleteThread,
+                "Archive or delete thread",
+                "x",
+            ),
+            entry(
+                PaletteAction::CopyLastReply,
+                "Copy last assistant reply",
+                "y",
+            ),
+            entry(
+                PaletteAction::NextBlocked,
+                "Jump to next blocked thread",
+                "b",
+            ),
+            entry(
+                PaletteAction::ReopenRequests,
+                "Reopen pending approval/question",
+                "/requests",
+            ),
+            entry(
+                PaletteAction::ResumeQueue,
+                "Resume held follow-up queue",
+                "",
+            ),
+            entry(
+                PaletteAction::RefreshTranscript,
+                "Refresh transcript",
+                "/refresh",
+            ),
+            entry(PaletteAction::InterruptTurn, "Stop active turn", "/stop"),
+            entry(PaletteAction::ToggleMouse, "Toggle mouse capture", ""),
+            entry(PaletteAction::ShowHelp, "Help & keybindings", "/help"),
+            entry(PaletteAction::Quit, "Quit pane", "Ctrl+D"),
         ];
         let filtered = (0..entries.len()).collect();
         Self {
@@ -491,10 +489,10 @@ impl CommandPaletteModal {
                     let text = if e.shortcut.is_empty() {
                         format!("{marker}{}", e.label)
                     } else {
-                        let left_w = w.saturating_sub(display_width(e.shortcut) + 3);
+                        let left_w = w.saturating_sub(display_width(&e.shortcut) + 3);
                         let left = truncate_to_width(&format!("{marker}{}", e.label), left_w);
                         let pad =
-                            w.saturating_sub(display_width(&left) + display_width(e.shortcut));
+                            w.saturating_sub(display_width(&left) + display_width(&e.shortcut));
                         format!("{left}{}{}", " ".repeat(pad.max(1)), e.shortcut)
                     };
                     let style = if active {
@@ -522,9 +520,25 @@ impl CommandPaletteModal {
 // 9. Help modal
 // ---------------------------------------------------------------------------
 
-pub struct HelpModal;
+pub struct HelpModal {
+    shortcuts: ShortcutsConfig,
+}
+
+impl Default for HelpModal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl HelpModal {
+    pub fn new() -> Self {
+        Self::with_shortcuts(ShortcutsConfig::default())
+    }
+
+    pub fn with_shortcuts(shortcuts: ShortcutsConfig) -> Self {
+        Self { shortcuts }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> ModalOutcome {
         match key.code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => ModalOutcome::Cancel,
@@ -547,6 +561,7 @@ impl HelpModal {
             ));
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        let s = &self.shortcuts;
         let lines = vec![
             Line::styled("Composer", theme.bold()),
             Line::raw("  Enter send · Shift/Alt+Enter or Ctrl+J newline · ↑↓ history"),
@@ -557,7 +572,14 @@ impl HelpModal {
             Line::raw("  PgUp/PgDn or wheel scroll · g top · G bottom (auto-tail)"),
             Line::raw("  Alt+↑ or click transcript to focus · j/k move · Enter/o expand"),
             Line::raw("  y copy focused message / code block / last assistant reply"),
-            Line::raw("  Ctrl+O activity split · Ctrl+T threads · Esc defer/interrupt"),
+            Line::raw(format!(
+                "  Ctrl+O activity split · {} threads · {} tree · Esc defer/interrupt",
+                s.threads, s.tree
+            )),
+            Line::raw(format!(
+                "  {} sidebar · {} side chat · {} new side chat · {}/{} focus area",
+                s.sidebar, s.side_chat, s.new_side_chat, s.focus_left, s.focus_right
+            )),
             Line::raw(""),
             Line::styled("Press Esc or Enter to close", theme.dim()),
         ];

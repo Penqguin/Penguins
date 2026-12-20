@@ -382,7 +382,12 @@ impl LocalEnvironment {
             None if !self.tracked_threads.contains(thread_id) => return Ok(false),
             _ => {}
         }
-        self.snapshot_thread(thread_id, true, false)?;
+        self.snapshot_thread(thread_id, true, false)
+            .map_err(|err| {
+                EnvironmentError::Unavailable(format!(
+                    "Disconnected before writing message for {thread_id}. The message was never sent: {err}"
+                ))
+            })?;
         self.thread_activity
             .get(thread_id)
             .and_then(|activity| activity.busy)

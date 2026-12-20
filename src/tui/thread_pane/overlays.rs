@@ -1,0 +1,369 @@
+//! Narrow left Sidebar overlay and full-screen `/tree` overlay handlers for [`ThreadPane`].
+
+use super::ThreadPane;
+use crate::keybindings::ShortcutAction;
+use crate::protocol::{HubClient, HubRequest, HubResponse, SidebarToggleMode, WorkspaceTarget};
+use crate::tui::composer::NewThreadOptions;
+use crate::tui::modals::{Modal, ThreadPickerItem, ThreadPickerModal};
+use crate::tui::sidebar::{Sidebar, SidebarRow};
+use crate::tui::tree::{TreeModal, TreeOutcome, TreeSelection};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+impl ThreadPane {
+    /// Toggles or recovers this window's left Sidebar via Hub, or uses a temporary narrow overlay
+    /// when below `narrow_sidebar_cols` (checking tmux window width and live docked sidebar state
+    /// in tmux mode) without overwriting persisted visibility/width.
+    pub fn toggle_left_sidebar(
+        &mut self,
+        mode: SidebarToggleMode,
+        client: &mut dyn HubClient,
+    ) -> Result<(), String> {
+        if self.left_sidebar_overlay.is_some()
+            && matches!(mode, SidebarToggleMode::Hide | SidebarToggleMode::Toggle)
+        {
+            self.left_sidebar_overlay = None;
+            return Ok(());
+        }
+        let use_overlay = if self.in_tmux {
+            match client.request(HubRequest::WindowSidebarState {
+                window_id: self.tmux_pane_id.clone(),
+            }) {
+                Ok(HubResponse::WindowSidebarState {
+                    has_sidebar,
+                    window_width,
+                }) => {
+                    !has_sidebar
+                        && window_width > 0
+                        && window_width < self.narrow_sidebar_cols
+                        && mode != SidebarToggleMode::Hide
+                }
+                _ => false,
+            }
+        } else {
+            self.last_area.width > 0 && self.last_area.width < self.narrow_sidebar_cols
+        };
+        if use_overlay {
+            let show = match mode {
+                SidebarToggleMode::Show => true,
+                SidebarToggleMode::Hide => false,
+                SidebarToggleMode::Toggle => self.left_sidebar_overlay.is_none(),
+            };
+            if show {
+                self.open_left_sidebar_overlay(client)?;
+            } else {
+                self.left_sidebar_overlay = None;
+            }
+            return Ok(());
+        }
+        match client.request(HubRequest::ToggleSidebar {
+            window_id: self.tmux_pane_id.clone(),
+            mode,
+        })? {
+            HubResponse::Ok => Ok(()),
+            HubResponse::Error(err) => {
+                self.set_toast(err);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn open_left_sidebar_overlay(
+        &mut self,
+        client: &mut dyn HubClient,
+    ) -> Result<(), String> {
+        self.refresh_sidebar_cache(client);
+        let cfg = crate::config::Config {
+            shortcuts: self.shortcuts.labels.clone(),
+            mouse: self.mouse_enabled,
+            sidebar_width: self.sidebar_width,
+            narrow_sidebar_cols: self.narrow_sidebar_cols,
+            narrow_side_chat_cols: self.narrow_side_chat_cols,
+            side_chat_width: self.default_side_chat_width,
+            ..crate::config::Config::default()
+        };
+        let mut sidebar = Sidebar::new(&cfg);
+        let mut snapshot = self.sidebar_snapshot.clone();
+        if snapshot.projects.is_empty() && !self.projects.is_empty() {
+            snapshot.projects = self.projects.clone();
+        }
+        snapshot.focused_thread_id = self.thread_id.clone();
+        sidebar.apply_snapshot(snapshot);
+        if let Some(tid) = &self.thread_id {
+            sidebar.select_thread_if_visible(tid);
+        }
+        self.left_sidebar_overlay = Some(sidebar);
+        Ok(())
+    }
+
+    pub(super) fn handle_left_sidebar_overlay_key(
+        &mut self,
+        key: KeyEvent,
+        client: &mut dyn HubClient,
+    ) -> Result<(), String> {
+        let Some(overlay) = self.left_sidebar_overlay.as_mut() else {
+            return Ok(());
+        };
+        // Forward all keys directly to an active modal inside the overlay (Rename/Archive/etc.).
+        if overlay.modal.is_some() {
+            let res = overlay.handle_key(key, client);
+            if overlay.should_quit {
+                self.left_sidebar_overlay = None;
+            }
+            return res;
+        }
+        if !overlay.filter_active
+            && let Some(action) = self.shortcuts.match_action(key)
+        {
+            match action {
+                ShortcutAction::ToggleSidebar | ShortcutAction::FocusRight => {
+                    self.left_sidebar_overlay = None;
+                    return Ok(());
+                }
+                ShortcutAction::OpenTree => {
+                    self.left_sidebar_overlay = None;
+                    return self.open_tree(client);
+                }
+                ShortcutAction::OpenThreads => {
+                    self.left_sidebar_overlay = None;
+                    return self.open_thread_picker(client);
+                }
+                ShortcutAction::ToggleSideChat => {
+                    self.left_sidebar_overlay = None;
+                    return self.toggle_side_chat(client);
+                }
+                ShortcutAction::NewSideChat => {
+                    self.left_sidebar_overlay = None;
+                    return self.open_new_side_chat(client);
+                }
+                ShortcutAction::FocusLeft => return Ok(()),
+            }
+        }
+        let has_mod = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        if key.code == KeyCode::Esc
+            && !has_mod
+            && !overlay.filter_active
+            && overlay.filter_query.is_empty()
+        {
+            self.left_sidebar_overlay = None;
+            return Ok(());
+        }
+        if key.code == KeyCode::Char('q') && !has_mod && !overlay.filter_active {
+            self.left_sidebar_overlay = None;
+            return Ok(());
+        }
+        if key.code == KeyCode::Enter
+            && !has_mod
+            && !overlay.filter_active
+            && let Some(row @ SidebarRow::Thread { .. }) = overlay.selected_row().cloned()
+        {
+            return self.open_overlay_thread_row(row, client);
+        }
+        if key.code == KeyCode::Char('n') && !has_mod && !overlay.filter_active {
+            let (env_id, pid) = if let Some((e, p)) = overlay.selected_env_and_project() {
+                (e, Some(p))
+            } else {
+                (self.env_id.clone(), self.project_id.clone())
+            };
+            self.left_sidebar_overlay = None;
+            return self.switch_thread(env_id, None, pid, client);
+        }
+        let res = overlay.handle_key(key, client);
+        if overlay.should_quit {
+            self.left_sidebar_overlay = None;
+        }
+        res
+    }
+
+    pub(super) fn open_overlay_thread_row(
+        &mut self,
+        row: SidebarRow,
+        client: &mut dyn HubClient,
+    ) -> Result<(), String> {
+        let SidebarRow::Thread { env_id, meta, .. } = row else {
+            return Ok(());
+        };
+        self.left_sidebar_overlay = None;
+        if meta.is_side_chat()
+            && let Some(parent_id) = meta.effective_parent_id()
+        {
+            return self.open_parent_with_side_chat(
+                env_id,
+                parent_id.to_owned(),
+                meta.thread_id,
+                client,
+            );
+        }
+        self.switch_thread(env_id, Some(meta.thread_id), None, client)
+    }
+
+    /// Opens the full-screen searchable `/tree` hierarchy overlay.
+    pub fn open_tree(&mut self, client: &mut dyn HubClient) -> Result<(), String> {
+        self.refresh_sidebar_cache(client);
+        self.tree_modal = Some(TreeModal::new(
+            self.projects.clone(),
+            self.thread_id.as_deref(),
+        ));
+        Ok(())
+    }
+
+    pub(super) fn handle_tree_key(
+        &mut self,
+        key: KeyEvent,
+        client: &mut dyn HubClient,
+    ) -> Result<(), String> {
+        let Some(tree) = self.tree_modal.as_mut() else {
+            return Ok(());
+        };
+        match tree.handle_key(key) {
+            TreeOutcome::Continue => Ok(()),
+            TreeOutcome::Close => {
+                self.tree_modal = None;
+                Ok(())
+            }
+            TreeOutcome::Open(selection) => {
+                self.tree_modal = None;
+                match selection {
+                    TreeSelection::Thread { env_id, thread_id } => {
+                        self.switch_thread(env_id, Some(thread_id), None, client)
+                    }
+                    TreeSelection::SideChat {
+                        env_id,
+                        parent_thread_id,
+                        side_chat_id,
+                    } => self.open_parent_with_side_chat(
+                        env_id,
+                        parent_thread_id,
+                        side_chat_id,
+                        client,
+                    ),
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_thread_picker(&mut self, client: &mut dyn HubClient) -> Result<(), String> {
+        self.refresh_sidebar_cache(client);
+        let mut items = Vec::new();
+        for proj in &self.projects {
+            collect_picker_threads(&proj.threads, &proj.title, &mut items);
+        }
+        self.modal = Some(Modal::ThreadPicker(ThreadPickerModal::new(
+            items,
+            self.thread_id.as_deref(),
+        )));
+        Ok(())
+    }
+
+    pub(super) fn default_new_thread_options_for(
+        &self,
+        env_id: &str,
+        project_id: Option<&str>,
+    ) -> NewThreadOptions {
+        let fallback_model = self.models.first().map(crate::models::default_selection);
+        let project_label = project_id.and_then(|pid| {
+            self.projects
+                .iter()
+                .find(|p| p.env_id == env_id && p.id == pid)
+                .map(|p| p.title.clone())
+        });
+        if let Some(pid) = project_id
+            && let Some(defaults) = self.state.get_project_defaults(env_id, pid)
+        {
+            return NewThreadOptions {
+                workspace: defaults.workspace.clone(),
+                branch: defaults.branch.clone(),
+                project_label,
+                is_side_chat: false,
+                model: defaults.model.clone().or(fallback_model),
+                runtime_mode: defaults.runtime_mode,
+                interaction_mode: defaults.interaction_mode,
+            };
+        }
+        if let Some(snap) = &self.snapshot {
+            let same_env = snap.meta.env_id == env_id;
+            let same_project = same_env && project_id.is_none_or(|pid| snap.meta.project_id == pid);
+            NewThreadOptions {
+                workspace: WorkspaceTarget::CurrentCheckout,
+                branch: same_project.then(|| snap.meta.branch.clone()).flatten(),
+                project_label,
+                is_side_chat: false,
+                model: if same_env {
+                    snap.meta.model.clone().or(fallback_model)
+                } else {
+                    fallback_model
+                },
+                runtime_mode: snap.meta.runtime_mode,
+                interaction_mode: snap.meta.interaction_mode,
+            }
+        } else {
+            NewThreadOptions {
+                project_label,
+                model: fallback_model,
+                ..NewThreadOptions::default()
+            }
+        }
+    }
+}
+
+fn collect_picker_threads(
+    nodes: &[crate::protocol::SidebarThreadNode],
+    project_title: &str,
+    out: &mut Vec<ThreadPickerItem>,
+) {
+    for node in nodes {
+        let is_side_chat = node.meta.is_side_chat();
+        let parent_thread_id = node.meta.effective_parent_id().map(str::to_owned);
+        out.push(ThreadPickerItem {
+            env_id: node.meta.env_id.clone(),
+            thread_id: node.meta.thread_id.clone(),
+            project_id: node.meta.project_id.clone(),
+            project_title: project_title.to_owned(),
+            title: node.meta.title.clone(),
+            status: node.meta.status.clone(),
+            attention: node.attention.state,
+            branch: node.meta.branch.clone(),
+            parent_thread_id,
+            is_side_chat,
+        });
+        collect_picker_threads(&node.children, project_title, out);
+    }
+}
+
+pub(super) fn cycle_reasoning_option(
+    selection: &mut crate::protocol::ModelSelection,
+    catalog: &[crate::protocol::ModelCatalogEntry],
+) -> String {
+    let entry = catalog
+        .iter()
+        .find(|e| e.instance_id == selection.instance_id && e.slug == selection.model);
+    let Some(opt) = entry.and_then(|e| {
+        e.options
+            .iter()
+            .find(|o| o.id == "reasoningEffort" || o.id == "reasoning")
+    }) else {
+        return format!(
+            "{} has no configurable reasoning option",
+            crate::models::format_model_selection(selection, catalog)
+        );
+    };
+    if opt.values.is_empty() {
+        return "No reasoning values available".into();
+    }
+    let current = selection
+        .options
+        .get(&opt.id)
+        .map(String::as_str)
+        .unwrap_or("");
+    let idx = opt
+        .values
+        .iter()
+        .position(|v| v == current)
+        .map(|i| (i + 1) % opt.values.len())
+        .unwrap_or(0);
+    let next = opt.values[idx].clone();
+    selection.options.insert(opt.id.clone(), next.clone());
+    format!("Reasoning: {next}")
+}

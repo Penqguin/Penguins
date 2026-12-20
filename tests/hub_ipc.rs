@@ -205,7 +205,13 @@ fn hub_rejects_archive_when_shell_jobs_change_after_inspection() {
     impl TmuxRunner for DynamicJobsTmux {
         fn run(&self, args: &[&str]) -> Result<TmuxOutput, String> {
             let stdout = match args.first().copied() {
-                Some("list-windows") => "t1\n".to_owned(),
+                Some("list-windows") => {
+                    if args.iter().any(|a| a.contains("#{window_id}")) {
+                        "@10\tt1\n".to_owned()
+                    } else {
+                        "t1\n".to_owned()
+                    }
+                }
                 Some("list-panes") => self.0.lock().unwrap().clone(),
                 _ => String::new(),
             };
@@ -419,7 +425,13 @@ fn archive_recheck_detects_job_restarted_during_rpc_and_skips_window_close_and_w
                 *self.killed_window.lock().unwrap() = true;
             }
             let stdout = match args.first().copied() {
-                Some("list-windows") => "t1\n".to_owned(),
+                Some("list-windows") => {
+                    if args.iter().any(|a| a.contains("#{window_id}")) {
+                        "@10\tt1\n".to_owned()
+                    } else {
+                        "t1\n".to_owned()
+                    }
+                }
                 Some("list-panes") => self.panes.lock().unwrap().clone(),
                 _ => String::new(),
             };
@@ -465,11 +477,13 @@ fn archive_recheck_detects_job_restarted_during_rpc_and_skips_window_close_and_w
                     status: "idle".into(),
                     active_run_id: None,
                     parent_thread_id: None,
+                    lineage: Default::default(),
                     worktree_path: Some(self.wt.clone()),
                     branch: Some("feat/recheck".into()),
                     model: None,
                     runtime_mode: RuntimeMode::FullAccess,
                     interaction_mode: InteractionMode::Default,
+                    settled: false,
                     updated_at: None,
                 },
                 project_root: self.repo.clone(),
@@ -728,7 +742,11 @@ fn archive_skips_worktree_removal_when_close_thread_window_fails() {
                     success: false,
                 }),
                 Some("list-windows") => Ok(TmuxOutput {
-                    stdout: "t1\n".into(),
+                    stdout: if args.iter().any(|a| a.contains("#{window_id}")) {
+                        "@10\tt1\n".into()
+                    } else {
+                        "t1\n".into()
+                    },
                     stderr: String::new(),
                     success: true,
                 }),
@@ -779,11 +797,13 @@ fn archive_skips_worktree_removal_when_close_thread_window_fails() {
                     status: "idle".into(),
                     active_run_id: None,
                     parent_thread_id: None,
+                    lineage: Default::default(),
                     worktree_path: Some(self.wt.clone()),
                     branch: Some("feat/killfail".into()),
                     model: None,
                     runtime_mode: RuntimeMode::FullAccess,
                     interaction_mode: InteractionMode::Default,
+                    settled: false,
                     updated_at: None,
                 },
                 project_root: self.repo.clone(),

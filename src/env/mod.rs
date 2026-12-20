@@ -12,13 +12,51 @@ pub mod local;
 pub mod rpc;
 
 use crate::protocol::{
-    BranchInfo, CreateThreadSpec, EnvironmentSummary, InteractionMode, ModelCatalogEntry,
-    ModelSelection, RequestResponse, RuntimeMode, ThreadMeta, ThreadSnapshotData, WorkflowSummary,
+    BranchInfo, CreateSideChatSpec, CreateThreadSpec, EnvironmentSummary, InteractionMode,
+    ModelCatalogEntry, ModelSelection, RequestResponse, RuntimeMode, ThreadMeta,
+    ThreadSnapshotData, WorkflowSummary,
 };
 use crate::requests::RequestSnapshot;
 use crate::skills::Skill;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Generates a unique, correlation-safe client message ID (UUIDv4-shaped) for ADR-0010 sends.
+pub fn generate_client_message_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let value =
+        time ^ ((std::process::id() as u128) << 64) ^ NEXT.fetch_add(1, Ordering::Relaxed) as u128;
+    let mut hex = format!("{value:032x}").into_bytes();
+    hex[12] = b'4';
+    hex[16] = b'8';
+    let s = String::from_utf8(hex).unwrap_or_default();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &s[0..8],
+        &s[8..12],
+        &s[12..16],
+        &s[16..20],
+        &s[20..32]
+    )
+}
+
+/// Checks whether an authoritative [`ThreadSnapshotData`] confirms delivery of `client_message_id`.
+///
+/// Per ADR-0010, correlation strictly requires matching the stable message ID and NEVER infers
+/// receipt from matching prompt text alone.
+pub fn correlate_sent_message(snapshot: &ThreadSnapshotData, client_message_id: &str) -> bool {
+    let expected = client_message_id.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    snapshot.messages.iter().any(|msg| msg.id == expected)
+        || snapshot.queued_messages.iter().any(|msg| msg.id == expected)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnvironmentError {
@@ -28,6 +66,33 @@ pub enum EnvironmentError {
     Unconfirmed(String),
     Unsupported(String),
     Transport(String),
+    SideChatPending {
+        target_thread_id: String,
+        reason: String,
+    },
+    SideChatTargetMissing {
+        target_thread_id: String,
+        reason: String,
+    },
+}
+
+/// Returns `true` only when `err` authoritatively reports that a thread is missing, deleted, or archived.
+/// Never classifies transient `Unconfirmed`, `Transport`, or non-thread rejections (e.g. model errors) as missing.
+pub fn is_missing_thread_error(err: &EnvironmentError) -> bool {
+    let msg = match err {
+        EnvironmentError::Rejected(msg) | EnvironmentError::Unavailable(msg) => {
+            msg.to_ascii_lowercase()
+        }
+        _ => return false,
+    };
+    msg.contains("thread")
+        && (msg.contains("not found")
+            || msg.contains("missing")
+            || msg.contains("does not exist")
+            || msg.contains("unknown")
+            || msg.contains("no such")
+            || msg.contains("deleted")
+            || msg.contains("archived"))
 }
 
 impl fmt::Display for EnvironmentError {
@@ -38,7 +103,9 @@ impl fmt::Display for EnvironmentError {
             | Self::Rejected(msg)
             | Self::Unconfirmed(msg)
             | Self::Unsupported(msg)
-            | Self::Transport(msg) => f.write_str(msg),
+            | Self::Transport(msg)
+            | Self::SideChatPending { reason: msg, .. }
+            | Self::SideChatTargetMissing { reason: msg, .. } => f.write_str(msg),
         }
     }
 }
@@ -114,8 +181,24 @@ pub trait Environment: Send {
 
     fn add_project(&mut self, path: &str) -> Result<ProjectRecord, EnvironmentError>;
     fn create_thread(&mut self, spec: &CreateThreadSpec) -> Result<String, EnvironmentError>;
+    fn create_side_chat(&mut self, spec: &CreateSideChatSpec) -> Result<String, EnvironmentError> {
+        let _ = spec;
+        Err(EnvironmentError::Unsupported(
+            "This Environment does not support native Side chats.".into(),
+        ))
+    }
     fn send_message(&mut self, thread_id: &str, text: &str)
     -> Result<SendResult, EnvironmentError>;
+    /// Sends a message tagged with a caller-provided stable `client_message_id` (ADR-0010)
+    /// so uncertain outcomes can be correlated against authoritative Thread snapshots on reconnect.
+    fn send_message_with_id(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        _client_message_id: &str,
+    ) -> Result<SendResult, EnvironmentError> {
+        self.send_message(thread_id, text)
+    }
     fn interrupt_turn(
         &mut self,
         thread_id: &str,

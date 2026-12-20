@@ -298,6 +298,7 @@ pub struct WorktreePickerModal {
     filter: String,
     branch_name_input: TextArea<'static>,
     editing_branch_name: bool,
+    branch_only: bool,
 }
 
 impl WorktreePickerModal {
@@ -329,6 +330,32 @@ impl WorktreePickerModal {
             filter: String::new(),
             branch_name_input,
             editing_branch_name: false,
+            branch_only: false,
+        }
+    }
+
+    /// Creates a branch picker that selects a branch for the current checkout (or updates base ref)
+    /// without forcing a new git worktree.
+    pub fn for_branch(branches: Vec<BranchInfo>, current_branch: Option<&str>) -> Self {
+        let mut selected = current_branch
+            .and_then(|cur| branches.iter().position(|b| b.name == cur))
+            .or_else(|| branches.iter().position(|b| b.is_default))
+            .unwrap_or(0);
+        if selected >= branches.len() {
+            selected = 0;
+        }
+        let mut branch_name_input = TextArea::default();
+        branch_name_input.set_cursor_line_style(Style::default());
+        branch_name_input.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+        let filtered: Vec<usize> = (0..branches.len()).collect();
+        Self {
+            branches,
+            filtered,
+            selected,
+            filter: String::new(),
+            branch_name_input,
+            editing_branch_name: false,
+            branch_only: true,
         }
     }
 
@@ -352,15 +379,18 @@ impl WorktreePickerModal {
         if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
             return ModalOutcome::Cancel;
         }
-        if key.code == KeyCode::Tab || key.code == KeyCode::BackTab {
+        if !self.branch_only && (key.code == KeyCode::Tab || key.code == KeyCode::BackTab) {
             self.editing_branch_name = !self.editing_branch_name;
             return ModalOutcome::Continue;
         }
         if (alt && key.code == KeyCode::Char('c')) || (ctrl && key.code == KeyCode::Char('x')) {
+            if self.branch_only {
+                return ModalOutcome::Submit(ModalResult::Branch(String::new()));
+            }
             return ModalOutcome::Submit(ModalResult::Worktree(WorkspaceTarget::CurrentCheckout));
         }
         if key.code == KeyCode::Enter {
-            let base_ref = self
+            let selected_branch = self
                 .filtered
                 .get(self.selected)
                 .and_then(|&idx| self.branches.get(idx))
@@ -370,10 +400,13 @@ impl WorktreePickerModal {
                     (!trimmed.is_empty()).then(|| trimmed.to_owned())
                 })
                 .unwrap_or_else(|| "HEAD".to_owned());
+            if self.branch_only {
+                return ModalOutcome::Submit(ModalResult::Branch(selected_branch));
+            }
             let raw_name = one_line(&self.branch_name_input.lines().join(""));
             let branch_name = (!raw_name.is_empty()).then_some(raw_name);
             return ModalOutcome::Submit(ModalResult::Worktree(WorkspaceTarget::NewWorktree {
-                base_ref,
+                base_ref: selected_branch,
                 branch_name,
             }));
         }
@@ -408,20 +441,23 @@ impl WorktreePickerModal {
     }
 
     pub fn render(&self, area: Rect, frame: &mut Frame<'_>, theme: Theme) {
+        let title = if self.branch_only {
+            " Select Branch (current checkout) "
+        } else {
+            " New Worktree · Base Branch "
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .padding(Padding::horizontal(1))
             .border_style(theme.accent())
-            .title(Span::styled(
-                " New Worktree · Base Branch ",
-                theme.accent_bold(),
-            ));
+            .title(Span::styled(title, theme.accent_bold()));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.height < 5 || inner.width < 12 {
             return;
         }
+        let name_rows = if self.branch_only { 0 } else { 1 };
         let [
             filter_area,
             list_area,
@@ -431,15 +467,20 @@ impl WorktreePickerModal {
         ] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Length(name_rows),
+            Constraint::Length(name_rows),
             Constraint::Length(1),
         ])
         .areas(inner);
 
+        let filter_label = if self.branch_only {
+            "Branch filter: "
+        } else {
+            "Base filter: "
+        };
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled("Base filter: ", theme.dim()),
+                Span::styled(filter_label, theme.dim()),
                 Span::raw(clean_filter_text(&self.filter)),
             ])),
             filter_area,
@@ -481,22 +522,25 @@ impl WorktreePickerModal {
         }
         frame.render_widget(Paragraph::new(lines), list_area);
 
-        let label_style = if self.editing_branch_name {
-            theme.accent_bold()
+        if !self.branch_only {
+            let label_style = if self.editing_branch_name {
+                theme.accent_bold()
+            } else {
+                theme.dim()
+            };
+            frame.render_widget(
+                Paragraph::new("Custom branch name (optional):").style(label_style),
+                name_label_area,
+            );
+            frame.render_widget(&self.branch_name_input, name_input_area);
+        }
+        let hint = if self.branch_only {
+            "↑↓ branch · Enter use branch · Alt+c clear · Esc cancel"
         } else {
-            theme.dim()
+            "↑↓ base · Tab branch name · Alt+c current checkout · Enter confirm · Esc cancel"
         };
         frame.render_widget(
-            Paragraph::new("Custom branch name (optional):").style(label_style),
-            name_label_area,
-        );
-        frame.render_widget(&self.branch_name_input, name_input_area);
-        frame.render_widget(
-            Paragraph::new(truncate_to_width(
-                "↑↓ base · Tab branch name · Alt+c current checkout · Enter confirm · Esc cancel",
-                hint_area.width as usize,
-            ))
-            .style(theme.dim()),
+            Paragraph::new(truncate_to_width(hint, hint_area.width as usize)).style(theme.dim()),
             hint_area,
         );
     }

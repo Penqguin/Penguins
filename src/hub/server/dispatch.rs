@@ -1,14 +1,19 @@
 use super::ipc::{
-    overlay_triage_attention, register_subscriber, release_unwatched_threads,
-    remove_subscriber_role, send_to_targets,
+    overlay_triage_attention, register_subscriber, release_unwatched_threads, send_to_targets,
 };
+use super::navigation::{
+    bind_client_window, focus_last_chat, focus_left_sidebar, prepare_thread_window,
+    record_pane_focus, resolve_client_window, route_switch_target, split_thread_in_tmux,
+    target_chat_pane, toggle_window_sidebar, window_sidebar_state,
+};
+use super::reliability::{dispatch_send_message, reconcile_send};
 use super::{Core, OutboundTarget, SubscriberRole};
 use crate::env::{Environment, EnvironmentError};
 use crate::protocol::*;
 use crate::requests::RequestState;
 use crate::tmux::layout::TmuxLayout;
 use crate::tmux::shell::{
-    is_clean_worktree, list_active_shell_jobs, posix_quote, remove_clean_local_worktree,
+    is_clean_worktree, list_active_shell_jobs, remove_clean_local_worktree,
     spawn_companion_in_window,
 };
 use std::path::{Path, PathBuf};
@@ -63,13 +68,15 @@ pub(super) fn handle_request(
                             is_browse,
                             env_id,
                             thread_id,
+                            side_env_id: None,
+                            side_thread_id: None,
                         },
                         tx,
                     );
                     HubResponse::Thread(thread)
                 }
                 Err(e) => {
-                    if is_browse {
+                    if is_browse && !core.subscribers.iter().any(|s| s.id == client_id) {
                         register_subscriber(
                             &mut core,
                             client_id,
@@ -78,11 +85,11 @@ pub(super) fn handle_request(
                                 is_browse: true,
                                 env_id: env_id.clone(),
                                 thread_id: None,
+                                side_env_id: None,
+                                side_thread_id: None,
                             },
                             tx,
                         );
-                    } else {
-                        remove_subscriber_role(client_id, &mut core);
                     }
                     if subscribed_upstream && let Some(id) = thread_id {
                         release_unwatched_threads(&mut core, vec![(env_id, id)]);
@@ -91,6 +98,96 @@ pub(super) fn handle_request(
                 }
             }
         }
+        HubRequest::SubscribeSideChat {
+            pane_id,
+            env_id,
+            thread_id,
+        } => {
+            let mut old_side: Option<(String, String)> = None;
+            let mut subscribed_upstream = false;
+            let result = if let Some(ref id) = thread_id {
+                match core.environments.get_mut(&env_id) {
+                    None => Err(EnvironmentError::Unavailable("Unknown environment".into())),
+                    Some(env) => env.subscribe_thread(id).and_then(|()| {
+                        subscribed_upstream = true;
+                        env.fetch_thread(id)
+                    }),
+                }
+                .map(|mut snap| {
+                    overlay_triage_attention(&core.triage, &mut snap);
+                    Some(snap)
+                })
+            } else {
+                Ok(None)
+            };
+            match result {
+                Ok(thread) => {
+                    if let Some(sub) = core.subscribers.iter_mut().find(|s| s.id == client_id)
+                        && let SubscriberRole::ThreadPane {
+                            env_id: sub_env,
+                            side_env_id,
+                            side_thread_id,
+                            ..
+                        } = &mut sub.role
+                    {
+                        let prev_env = std::mem::replace(
+                            side_env_id,
+                            thread_id.as_ref().map(|_| env_id.clone()),
+                        );
+                        let prev = std::mem::replace(side_thread_id, thread_id.clone());
+                        if let Some(prev_id) = prev
+                            && !prev_id.is_empty()
+                            && (thread_id.as_deref() != Some(prev_id.as_str())
+                                || prev_env.as_deref().unwrap_or(sub_env.as_str()) != env_id)
+                        {
+                            old_side = Some((prev_env.unwrap_or_else(|| sub_env.clone()), prev_id));
+                        }
+                    } else if let Some(ref id) = thread_id {
+                        register_subscriber(
+                            &mut core,
+                            client_id,
+                            SubscriberRole::ThreadPane {
+                                pane_id,
+                                is_browse: false,
+                                env_id: env_id.clone(),
+                                thread_id: None,
+                                side_env_id: Some(env_id),
+                                side_thread_id: Some(id.clone()),
+                            },
+                            tx,
+                        );
+                    }
+                    if let Some(pair) = old_side {
+                        release_unwatched_threads(&mut core, vec![pair]);
+                    }
+                    HubResponse::Thread(thread)
+                }
+                Err(e) => {
+                    if subscribed_upstream && let Some(id) = thread_id {
+                        release_unwatched_threads(&mut core, vec![(env_id, id)]);
+                    }
+                    HubResponse::Error(e.to_string())
+                }
+            }
+        }
+        HubRequest::NotifyPaneFocus { pane_id, window_id } => {
+            record_pane_focus(&mut core, client_id, &pane_id, window_id.as_deref());
+            HubResponse::Ok
+        }
+        HubRequest::BindClientWindow {
+            window_id,
+            tmux_pane_id,
+        } => {
+            bind_client_window(&mut core, client_id, window_id, tmux_pane_id);
+            HubResponse::Ok
+        }
+        HubRequest::ToggleSidebar { window_id, mode } => {
+            toggle_window_sidebar(&mut core, client_id, window_id.as_deref(), mode)
+        }
+        HubRequest::WindowSidebarState { window_id } => {
+            window_sidebar_state(&core, client_id, window_id.as_deref())
+        }
+        HubRequest::GetSidebarSnapshot => HubResponse::Sidebar(core.triage.sidebar_snapshot()),
         HubRequest::ListModels { env_id } => with_env(&mut core, &env_id, |e| e.list_models())
             .map(HubResponse::Models)
             .unwrap_or_else(HubResponse::Error),
@@ -127,28 +224,34 @@ pub(super) fn handle_request(
             None => HubResponse::ShellJobs(Vec::new()),
         },
         HubRequest::FocusProject { env_id, project_id } => {
+            // Ordinary focus updates only the targeted chat pane in the active window (ADR-0009).
+            let win = resolve_client_window(&core, client_id, None);
             let target_thread = core.triage.primary_thread_for_project(&env_id, &project_id);
             if let Some(ref tid) = target_thread {
                 core.triage.set_focused_thread(Some(tid.clone()));
             }
-            if let Some(runner) = core.tmux.as_ref() {
-                let layout = TmuxLayout::new(runner, core.session.clone());
-                let _ = layout.select_browse_window();
-            }
-            outgoing.push((
-                OutboundTarget::BrowsePanes,
-                HubEvent::SwitchPaneTarget {
-                    env_id,
-                    thread_id: target_thread,
-                    project_id: Some(project_id),
-                },
-            ));
+            route_switch_target(
+                &core,
+                win.as_deref(),
+                env_id,
+                target_thread,
+                Some(project_id),
+                None,
+                false,
+                &mut outgoing,
+            );
             outgoing.push((
                 OutboundTarget::AllSidebars,
                 HubEvent::SidebarUpdated(core.triage.sidebar_snapshot()),
             ));
             HubResponse::Ok
         }
+        HubRequest::ReconcileSend {
+            env_id,
+            thread_id,
+            client_message_id,
+            text,
+        } => reconcile_send(&mut core, env_id, thread_id, client_message_id, text),
         HubRequest::Shutdown => {
             core.stopping.store(true, Ordering::Relaxed);
             HubResponse::Ok
@@ -197,32 +300,20 @@ fn handle_action(
 ) -> HubResponse {
     match action {
         SidebarAction::NextBlocked { current_thread_id } => {
+            let win = resolve_client_window(core, client_id, None);
             match core.triage.next_blocked(current_thread_id.as_deref()) {
                 Some(next) => {
                     core.triage.set_focused_thread(Some(next.thread_id.clone()));
-                    let promoted = core.tmux.as_ref().is_some_and(|runner| {
-                        TmuxLayout::new(runner, core.session.clone())
-                            .has_thread_window(&next.thread_id)
-                    });
-                    if promoted {
-                        if let Some(runner) = core.tmux.as_ref() {
-                            let layout = TmuxLayout::new(runner, core.session.clone());
-                            let _ = layout.focus_window(&format!("thread-{}", next.thread_id));
-                        }
-                    } else {
-                        if let Some(runner) = core.tmux.as_ref() {
-                            let layout = TmuxLayout::new(runner, core.session.clone());
-                            let _ = layout.select_browse_window();
-                        }
-                        outgoing.push((
-                            OutboundTarget::BrowsePanes,
-                            HubEvent::SwitchPaneTarget {
-                                env_id: next.env_id.clone(),
-                                thread_id: Some(next.thread_id.clone()),
-                                project_id: None,
-                            },
-                        ));
-                    }
+                    route_switch_target(
+                        core,
+                        win.as_deref(),
+                        next.env_id.clone(),
+                        Some(next.thread_id.clone()),
+                        None,
+                        None,
+                        false,
+                        outgoing,
+                    );
                     outgoing.push((
                         OutboundTarget::AllSidebars,
                         HubEvent::SidebarUpdated(core.triage.sidebar_snapshot()),
@@ -237,31 +328,55 @@ fn handle_action(
             }
         }
         SidebarAction::Open { env_id, thread_id } => {
-            core.triage.set_focused_thread(Some(thread_id.clone()));
-            let has_dedicated = core.tmux.as_ref().is_some_and(|runner| {
-                TmuxLayout::new(runner, core.session.clone()).has_thread_window(&thread_id)
-            });
-            if has_dedicated {
-                if let Some(runner) = core.tmux.as_ref() {
-                    let layout = TmuxLayout::new(runner, core.session.clone());
-                    let _ = layout.focus_window(&format!("thread-{thread_id}"));
-                    let _ = layout.focus_thread_pane();
+            // ADR-0009: keep navigation local to the focused/last-focused chat pane.
+            let win = resolve_client_window(core, client_id, None);
+            if core.tmux.is_some() && target_chat_pane(core, win.as_deref()).is_none() {
+                let Some(window) = win.as_deref() else {
+                    return HubResponse::Error("Cannot resolve chat window".into());
+                };
+                if let Err(err) = super::navigation::recover_chat(core, window, &env_id, &thread_id)
+                {
+                    return HubResponse::Error(err);
                 }
-            } else {
-                if let Some(runner) = core.tmux.as_ref() {
-                    let layout = TmuxLayout::new(runner, core.session.clone());
-                    let _ = layout.select_browse_window();
-                    let _ = layout.focus_thread_pane();
-                }
-                outgoing.push((
-                    OutboundTarget::BrowsePanes,
-                    HubEvent::SwitchPaneTarget {
-                        env_id,
-                        thread_id: Some(thread_id),
-                        project_id: None,
-                    },
-                ));
+                return HubResponse::Ok;
             }
+            core.triage.set_focused_thread(Some(thread_id.clone()));
+            let _ = focus_last_chat(core, win.as_deref());
+            route_switch_target(
+                core,
+                win.as_deref(),
+                env_id,
+                Some(thread_id),
+                None,
+                None,
+                false,
+                outgoing,
+            );
+            outgoing.push((
+                OutboundTarget::AllSidebars,
+                HubEvent::SidebarUpdated(core.triage.sidebar_snapshot()),
+            ));
+            HubResponse::Ok
+        }
+        SidebarAction::OpenWithSideChat {
+            env_id,
+            parent_thread_id,
+            side_chat_id,
+        } => {
+            let win = resolve_client_window(core, client_id, None);
+            core.triage
+                .set_focused_thread(Some(parent_thread_id.clone()));
+            let _ = focus_last_chat(core, win.as_deref());
+            route_switch_target(
+                core,
+                win.as_deref(),
+                env_id,
+                Some(parent_thread_id),
+                None,
+                Some(side_chat_id),
+                false,
+                outgoing,
+            );
             outgoing.push((
                 OutboundTarget::AllSidebars,
                 HubEvent::SidebarUpdated(core.triage.sidebar_snapshot()),
@@ -269,14 +384,45 @@ fn handle_action(
             HubResponse::Ok
         }
         SidebarAction::Peek { env_id, thread_id } => {
-            outgoing.push((
-                OutboundTarget::BrowsePanes,
-                HubEvent::SwitchPaneTarget {
-                    env_id,
-                    thread_id: Some(thread_id),
-                    project_id: None,
-                },
-            ));
+            let win = resolve_client_window(core, client_id, None);
+            route_switch_target(
+                core,
+                win.as_deref(),
+                env_id,
+                Some(thread_id),
+                None,
+                None,
+                false,
+                outgoing,
+            );
+            HubResponse::Ok
+        }
+        SidebarAction::ToggleSidebar { window_id, mode } => {
+            toggle_window_sidebar(core, client_id, window_id.as_deref(), mode)
+        }
+        SidebarAction::FocusLastChatPane { window_id } => {
+            let win = resolve_client_window(core, client_id, window_id.as_deref());
+            focus_last_chat(core, win.as_deref())
+        }
+        SidebarAction::FocusSidebar { window_id } => {
+            let win = resolve_client_window(core, client_id, window_id.as_deref());
+            focus_left_sidebar(core, win.as_deref())
+        }
+        SidebarAction::OpenTree
+        | SidebarAction::OpenThreads
+        | SidebarAction::ToggleSideChat
+        | SidebarAction::NewSideChat => {
+            let win = resolve_client_window(core, client_id, None);
+            let _ = focus_last_chat(core, win.as_deref());
+            let event = match action {
+                SidebarAction::OpenTree => HubEvent::OpenTreeOverlay,
+                SidebarAction::OpenThreads => HubEvent::OpenThreadsOverlay,
+                SidebarAction::ToggleSideChat => HubEvent::ToggleSideChat,
+                _ => HubEvent::NewSideChat,
+            };
+            if let Some(target) = target_chat_pane(core, win.as_deref()) {
+                outgoing.push((target, event));
+            }
             HubResponse::Ok
         }
         SidebarAction::Split {
@@ -311,19 +457,18 @@ fn handle_action(
             open_companion_shell(core, &env_id, &thread_id, outgoing)
         }
         SidebarAction::NewThread { env_id, project_id } => {
-            if let Some(runner) = core.tmux.as_ref() {
-                let layout = TmuxLayout::new(runner, core.session.clone());
-                let _ = layout.select_browse_window();
-                let _ = layout.focus_thread_pane();
-            }
-            outgoing.push((
-                OutboundTarget::BrowsePanes,
-                HubEvent::SwitchPaneTarget {
-                    env_id,
-                    thread_id: None,
-                    project_id: Some(project_id),
-                },
-            ));
+            let win = resolve_client_window(core, client_id, None);
+            let _ = focus_last_chat(core, win.as_deref());
+            route_switch_target(
+                core,
+                win.as_deref(),
+                env_id,
+                None,
+                Some(project_id),
+                None,
+                false,
+                outgoing,
+            );
             HubResponse::Ok
         }
         SidebarAction::RenameThread {
@@ -404,10 +549,15 @@ fn open_companion_shell(
             .as_deref()
             .unwrap_or(&thread.project_root),
     );
-    let target = format!("={}:=thread-{thread_id}", core.session);
     match core.tmux.as_deref() {
         Some(runner) => {
-            match spawn_companion_in_window(runner, &target, summary.ssh_host.as_deref(), &dir) {
+            let layout = TmuxLayout::new(runner, core.session.clone());
+            let target = layout
+                .thread_window_id(thread_id)
+                .ok_or_else(|| format!("Could not resolve thread window for `{thread_id}`."));
+            match target.and_then(|win| {
+                spawn_companion_in_window(runner, &win, summary.ssh_host.as_deref(), &dir)
+            }) {
                 Ok(()) => HubResponse::Ok,
                 Err(error) => HubResponse::Error(error),
             }
@@ -558,13 +708,52 @@ fn handle_command(
                 Err(e) => HubResponse::Error(e),
             }
         }
+        ThreadCommand::CreateSideChat(spec) => {
+            let env_id = spec.env_id.clone();
+            let res = core
+                .environments
+                .get_mut(&env_id)
+                .ok_or_else(|| EnvironmentError::Unavailable("Unknown environment".into()))
+                .and_then(|e| e.create_side_chat(&spec));
+            match res {
+                Ok(id) => {
+                    refresh_shell_snapshot(core, &env_id, outgoing);
+                    HubResponse::CreatedThread {
+                        env_id,
+                        thread_id: id,
+                    }
+                }
+                Err(EnvironmentError::SideChatPending {
+                    target_thread_id,
+                    reason,
+                }) => {
+                    refresh_shell_snapshot(core, &env_id, outgoing);
+                    HubResponse::SideChatDeliveryFailed {
+                        env_id,
+                        target_thread_id,
+                        reason,
+                    }
+                }
+                Err(EnvironmentError::SideChatTargetMissing {
+                    target_thread_id,
+                    reason,
+                }) => {
+                    refresh_shell_snapshot(core, &env_id, outgoing);
+                    HubResponse::SideChatTargetMissing {
+                        env_id,
+                        target_thread_id,
+                        reason,
+                    }
+                }
+                Err(e) => HubResponse::Error(e.to_string()),
+            }
+        }
         ThreadCommand::SendMessage {
             env_id,
             thread_id,
             text,
-        } => mutate(core, &env_id, |e| {
-            e.send_message(&thread_id, &text).map(|_| ())
-        }),
+            client_message_id,
+        } => dispatch_send_message(core, env_id, thread_id, text, client_message_id),
         ThreadCommand::InterruptTurn {
             env_id,
             thread_id,
@@ -758,90 +947,4 @@ fn mutate(
     with_env(core, env_id, operation)
         .map(|_| HubResponse::Ok)
         .unwrap_or_else(HubResponse::Error)
-}
-
-fn binary_path_quoted() -> String {
-    let exe = std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "penguins".to_owned());
-    posix_quote(&exe)
-}
-
-fn sidebar_pane_command(socket_path: &Path) -> String {
-    format!(
-        "{} __sidebar --socket {}",
-        binary_path_quoted(),
-        posix_quote(&socket_path.to_string_lossy())
-    )
-}
-
-fn thread_pane_command(socket_path: &Path, pane_id: &str, env_id: &str, thread_id: &str) -> String {
-    format!(
-        "{} __thread --socket {} --pane-id {} --env {} --thread {}",
-        binary_path_quoted(),
-        posix_quote(&socket_path.to_string_lossy()),
-        posix_quote(pane_id),
-        posix_quote(env_id),
-        posix_quote(thread_id),
-    )
-}
-
-fn prepare_thread_window(core: &mut Core, env_id: &str, thread_id: &str) -> Result<(), String> {
-    let thread = with_env(core, env_id, |env| env.fetch_thread(thread_id))?;
-    let directory = PathBuf::from(
-        thread
-            .meta
-            .worktree_path
-            .as_deref()
-            .unwrap_or(&thread.project_root),
-    );
-    core.pane_counter += 1;
-    let pane_id = format!("thread-{}", core.pane_counter);
-    let sidebar = sidebar_pane_command(&core.socket_path);
-    let thread_pane = thread_pane_command(&core.socket_path, &pane_id, env_id, thread_id);
-    let sidebar_width = core.sidebar_width;
-    let runner = core
-        .tmux
-        .as_ref()
-        .ok_or_else(|| "No tmux runner is configured for this Hub.".to_owned())?;
-    let layout = TmuxLayout::new(runner, core.session.clone());
-    layout.promote_thread(thread_id, &directory, &sidebar, &thread_pane, sidebar_width)?;
-    core.triage.set_open_window(thread_id, true);
-    Ok(())
-}
-
-fn split_thread_in_tmux(
-    core: &mut Core,
-    env_id: &str,
-    thread_id: &str,
-    vertical: bool,
-) -> Result<(), String> {
-    // ADR-0008: splitting a thread promotes the active thread into a dedicated Thread window
-    // (or targets its existing window) and splits the Thread pane area, never the Sidebar.
-    let anchor = core
-        .triage
-        .sidebar_snapshot()
-        .focused_thread_id
-        .filter(|focused| core.triage.thread_attention(env_id, focused).is_some())
-        .unwrap_or_else(|| thread_id.to_owned());
-    prepare_thread_window(core, env_id, &anchor)?;
-    let thread = with_env(core, env_id, |env| env.fetch_thread(thread_id))?;
-    let directory = PathBuf::from(
-        thread
-            .meta
-            .worktree_path
-            .as_deref()
-            .unwrap_or(&thread.project_root),
-    );
-    core.pane_counter += 1;
-    let pane_id = format!("split-{}", core.pane_counter);
-    let thread_pane = thread_pane_command(&core.socket_path, &pane_id, env_id, thread_id);
-    let window_name = format!("thread-{anchor}");
-    let runner = core
-        .tmux
-        .as_ref()
-        .ok_or_else(|| "No tmux runner is configured for this Hub.".to_owned())?;
-    let layout = TmuxLayout::new(runner, core.session.clone());
-    layout.split_thread_pane(Some(&window_name), vertical, &directory, &thread_pane)
 }

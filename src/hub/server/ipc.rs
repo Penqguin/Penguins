@@ -116,14 +116,42 @@ fn read_bounded_line(
         .map_err(|e| format!("non-UTF8 Hub request: {e}"))
 }
 
+fn collect_subscriber_threads(role: &SubscriberRole, out: &mut Vec<(String, String)>) {
+    if let SubscriberRole::ThreadPane {
+        env_id,
+        thread_id,
+        side_env_id,
+        side_thread_id,
+        ..
+    } = role
+    {
+        if let Some(tid) = thread_id {
+            out.push((env_id.clone(), tid.clone()));
+        }
+        if let Some(sid) = side_thread_id {
+            out.push((
+                side_env_id.clone().unwrap_or_else(|| env_id.clone()),
+                sid.clone(),
+            ));
+        }
+    }
+}
+
 pub(super) fn release_unwatched_threads(core: &mut Core, candidates: Vec<(String, String)>) {
     for (env_id, tid) in candidates {
-        let still_watched = core.subscribers.iter().any(|sub| {
-            matches!(
-                &sub.role,
-                SubscriberRole::ThreadPane { env_id: e, thread_id: Some(t), .. }
-                    if e == &env_id && t == &tid
-            )
+        let still_watched = core.subscribers.iter().any(|sub| match &sub.role {
+            SubscriberRole::ThreadPane {
+                env_id: e,
+                thread_id,
+                side_env_id,
+                side_thread_id,
+                ..
+            } => {
+                (e == &env_id && thread_id.as_deref() == Some(tid.as_str()))
+                    || (side_env_id.as_deref().unwrap_or(e.as_str()) == env_id
+                        && side_thread_id.as_deref() == Some(tid.as_str()))
+            }
+            SubscriberRole::Sidebar => false,
         });
         if !still_watched && let Some(env) = core.environments.get_mut(&env_id) {
             let _ = env.unsubscribe_thread(&tid);
@@ -135,14 +163,7 @@ pub(super) fn remove_subscriber_role(client_id: u64, core: &mut Core) {
     let mut removed_threads = Vec::new();
     core.subscribers.retain(|sub| {
         if sub.id == client_id {
-            if let SubscriberRole::ThreadPane {
-                env_id,
-                thread_id: Some(tid),
-                ..
-            } = &sub.role
-            {
-                removed_threads.push((env_id.clone(), tid.clone()));
-            }
+            collect_subscriber_threads(&sub.role, &mut removed_threads);
             false
         } else {
             true
@@ -156,6 +177,7 @@ fn unregister_subscriber(client_id: u64, core: &Arc<Mutex<Core>>) {
         return;
     };
     remove_subscriber_role(client_id, &mut core);
+    core.client_windows.remove(&client_id);
     core.inspected_shell_jobs
         .retain(|(cid, _, _), _| *cid != client_id);
 }
@@ -168,22 +190,13 @@ pub(super) fn register_subscriber(
 ) {
     let mut displaced = Vec::new();
     if let Some(existing) = core.subscribers.iter_mut().find(|s| s.id == client_id) {
-        if let SubscriberRole::ThreadPane {
-            env_id: old_env,
-            thread_id: Some(old_tid),
-            ..
-        } = &existing.role
-        {
-            let still_same = matches!(
-                &role,
-                SubscriberRole::ThreadPane {
-                    env_id: new_env,
-                    thread_id: Some(new_tid),
-                    ..
-                } if new_env == old_env && new_tid == old_tid
-            );
-            if !still_same {
-                displaced.push((old_env.clone(), old_tid.clone()));
+        let mut old_threads = Vec::new();
+        collect_subscriber_threads(&existing.role, &mut old_threads);
+        let mut new_threads = Vec::new();
+        collect_subscriber_threads(&role, &mut new_threads);
+        for pair in old_threads {
+            if !new_threads.contains(&pair) {
+                displaced.push(pair);
             }
         }
         existing.role = role;
@@ -208,7 +221,10 @@ pub(super) fn send_to_targets(core: &mut Core, items: &[(OutboundTarget, HubEven
         for sub in core.subscribers.iter() {
             let matches = match (target, &sub.role) {
                 (OutboundTarget::AllSubscribers, _) => true,
-                (OutboundTarget::AllSidebars, SubscriberRole::Sidebar) => true,
+                // Deliver SidebarUpdated to both Sidebar and ThreadPane subscribers so thread
+                // panes receive live Side chat siblings, unread/attention badges, and /tree updates.
+                (OutboundTarget::AllSidebars, SubscriberRole::Sidebar)
+                | (OutboundTarget::AllSidebars, SubscriberRole::ThreadPane { .. }) => true,
                 (
                     OutboundTarget::BrowsePanes,
                     SubscriberRole::ThreadPane {
@@ -216,13 +232,26 @@ pub(super) fn send_to_targets(core: &mut Core, items: &[(OutboundTarget, HubEven
                     },
                 ) => true,
                 (
+                    OutboundTarget::SinglePane { pane_id },
+                    SubscriberRole::ThreadPane {
+                        pane_id: sub_pane_id,
+                        ..
+                    },
+                ) => sub_pane_id == pane_id,
+                (
                     OutboundTarget::ThreadPanes { env_id, thread_id },
                     SubscriberRole::ThreadPane {
                         env_id: sub_env,
-                        thread_id: Some(sub_tid),
+                        thread_id: sub_tid,
+                        side_env_id: sub_senv,
+                        side_thread_id: sub_sid,
                         ..
                     },
-                ) => sub_env == env_id && sub_tid == thread_id,
+                ) => {
+                    (sub_env == env_id && sub_tid.as_deref() == Some(thread_id.as_str()))
+                        || (sub_senv.as_deref().unwrap_or(sub_env.as_str()) == env_id
+                            && sub_sid.as_deref() == Some(thread_id.as_str()))
+                }
                 _ => false,
             };
             if matches {
@@ -242,14 +271,7 @@ pub(super) fn send_to_targets(core: &mut Core, items: &[(OutboundTarget, HubEven
         let mut removed_threads = Vec::new();
         core.subscribers.retain(|s| {
             if dead_ids.contains(&s.id) {
-                if let SubscriberRole::ThreadPane {
-                    env_id,
-                    thread_id: Some(tid),
-                    ..
-                } = &s.role
-                {
-                    removed_threads.push((env_id.clone(), tid.clone()));
-                }
+                collect_subscriber_threads(&s.role, &mut removed_threads);
                 false
             } else {
                 true

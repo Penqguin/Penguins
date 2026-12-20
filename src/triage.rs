@@ -213,14 +213,14 @@ impl TriageEngine {
         Some(self.attention_for_entry(env_id, thread_id, entry))
     }
 
-    /// Returns the most recent thread ID for `(env_id, project_id)`, if any exists.
+    /// Returns the most recent top-level thread ID for `(env_id, project_id)`, if any exists.
     pub fn primary_thread_for_project(&self, env_id: &str, project_id: &str) -> Option<String> {
         self.threads
             .values()
             .filter(|t| {
                 t.record.meta.env_id == env_id
                     && t.record.meta.project_id == project_id
-                    && t.record.meta.parent_thread_id.is_none()
+                    && t.record.meta.is_top_level()
             })
             .max_by(|a, b| a.record.meta.updated_at.cmp(&b.record.meta.updated_at))
             .map(|t| t.record.meta.thread_id.clone())
@@ -241,7 +241,7 @@ impl TriageEngine {
                 .pending_request_ids
                 .iter()
                 .all(|request| thread.deferred_request_ids.contains(request));
-            let ancestors = self.ancestors(env_id, thread.record.meta.parent_thread_id.as_deref());
+            let ancestors = self.ancestors(env_id, thread.record.meta.effective_parent_id());
             let candidate = NextBlocked {
                 env_id: env_id.clone(),
                 thread_id: id.clone(),
@@ -273,7 +273,7 @@ impl TriageEngine {
             for ((thread_env, _), thread) in &self.threads {
                 if thread_env == env_id
                     && thread.record.meta.project_id == *project_id
-                    && thread.record.meta.parent_thread_id.is_none()
+                    && thread.record.meta.effective_parent_id().is_none()
                 {
                     roots.push(self.thread_node(env_id, &thread.record.meta));
                 }
@@ -303,7 +303,7 @@ impl TriageEngine {
             cursor = self
                 .threads
                 .get(&(env_id.into(), id.into()))
-                .and_then(|t| t.record.meta.parent_thread_id.as_deref());
+                .and_then(|t| t.record.meta.effective_parent_id());
             if result.len() > self.threads.len() {
                 break;
             }
@@ -315,7 +315,7 @@ impl TriageEngine {
     fn has_blocked_descendant(&self, env_id: &str, parent_id: &str) -> bool {
         self.threads.iter().any(|((env, id), t)| {
             env == env_id
-                && t.record.meta.parent_thread_id.as_deref() == Some(parent_id)
+                && t.record.meta.effective_parent_id() == Some(parent_id)
                 && (t.attention == AttentionState::Blocked
                     || self.has_blocked_descendant(env_id, id))
         })
@@ -344,7 +344,7 @@ impl TriageEngine {
             .iter()
             .filter(|((env, _), t)| {
                 env == env_id
-                    && t.record.meta.parent_thread_id.as_deref() == Some(meta.thread_id.as_str())
+                    && t.record.meta.effective_parent_id() == Some(meta.thread_id.as_str())
             })
             .map(|(_, t)| self.thread_node(env_id, &t.record.meta))
             .collect();

@@ -10,6 +10,16 @@ use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::time::Duration;
 
+fn catalog_entry(env: &str) -> penguins::protocol::ModelCatalogEntry {
+    penguins::protocol::ModelCatalogEntry {
+        instance_id: env.into(),
+        provider_name: "Codex".into(),
+        slug: "example".into(),
+        display_name: "Example".into(),
+        options: vec![],
+    }
+}
+
 struct Hub(
     Result<HubResponse, String>,
     Vec<SidebarProjectNode>,
@@ -19,6 +29,9 @@ struct Hub(
 impl HubClient for Hub {
     fn request(&mut self, request: HubRequest) -> Result<HubResponse, String> {
         match request {
+            HubRequest::ListModels { env_id } => {
+                Ok(HubResponse::Models(vec![catalog_entry(&env_id)]))
+            }
             HubRequest::SubscribeThread { .. } => self.0.clone(),
             HubRequest::ListProjects { env_id } => Ok(HubResponse::Projects(
                 self.1
@@ -50,11 +63,13 @@ fn snapshot(env: &str) -> ThreadSnapshotData {
             status: "idle".into(),
             active_run_id: None,
             parent_thread_id: None,
+            lineage: Default::default(),
             worktree_path: None,
             branch: None,
             model: None,
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
+            settled: false,
             updated_at: None,
         },
         project_root: String::new(),
@@ -80,17 +95,18 @@ fn snapshot(env: &str) -> ThreadSnapshotData {
 }
 
 fn pane() -> ThreadPane {
-    ThreadPane::new(
+    ThreadPane::new_with_state(
         "pane".into(),
         "local".into(),
         Some("t1".into()),
         Some("p1".into()),
         &Config::default(),
+        penguins::state::WorkspaceState::in_memory(),
     )
 }
 
 #[test]
-fn a_failed_switch_clears_the_previous_transcript_and_request() {
+fn a_failed_switch_preserves_the_previous_transcript_and_request() {
     for reply in [
         Ok(HubResponse::Error("Thread unavailable".into())),
         Err("Hub disconnected".into()),
@@ -104,11 +120,11 @@ fn a_failed_switch_clears_the_previous_transcript_and_request() {
 
         let mut hub = Hub(reply, vec![], None);
         let result = pane.switch_thread("remote".into(), Some("t1".into()), None, &mut hub);
-        assert!(result.is_err() || pane.toast().is_some());
-        pane.apply_hub_event(HubEvent::ThreadUpdated(snapshot("local")), &mut hub)
+        assert!(result.is_err());
+        pane.apply_hub_event(HubEvent::ThreadUpdated(snapshot("remote")), &mut hub)
             .unwrap();
-        assert!(pane.snapshot.is_none());
-        assert!(pane.request_card.is_none());
+        assert_eq!(pane.snapshot.as_ref().unwrap().meta.env_id, "local");
+        assert!(pane.request_card.is_some());
         terminal
             .draw(|frame| pane.render(frame, frame.area()))
             .unwrap();
@@ -119,7 +135,7 @@ fn a_failed_switch_clears_the_previous_transcript_and_request() {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(!rendered.contains("Previous transcript message"));
+        assert!(rendered.contains("Previous transcript message"));
     }
 }
 
@@ -132,17 +148,19 @@ fn draft_and_deferred_request_stay_with_their_environment() {
         None,
     );
     pane.apply_snapshot(snapshot("local"));
-    pane.composer.set_draft("local draft");
     pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut hub)
         .unwrap();
     assert!(pane.request_card.is_none());
+    pane.handle_paste("local draft");
 
     hub.0 = Ok(HubResponse::Thread(Some(snapshot("remote"))));
     pane.switch_thread("remote".into(), Some("t1".into()), None, &mut hub)
         .unwrap();
     assert!(pane.composer.text().is_empty());
     assert_eq!(pane.focus, PaneFocus::RequestCard);
-    pane.composer.set_draft("remote draft");
+    pane.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut hub)
+        .unwrap();
+    pane.handle_paste("remote draft");
 
     hub.0 = Ok(HubResponse::Thread(Some(snapshot("local"))));
     pane.switch_thread("local".into(), Some("t1".into()), None, &mut hub)
@@ -154,7 +172,7 @@ fn draft_and_deferred_request_stay_with_their_environment() {
     pane.switch_thread("remote".into(), Some("t1".into()), None, &mut hub)
         .unwrap();
     assert_eq!(pane.composer.text(), "remote draft");
-    assert_eq!(pane.focus, PaneFocus::RequestCard);
+    assert!(pane.request_card.is_none());
 }
 
 #[test]
@@ -163,12 +181,12 @@ fn new_thread_drafts_are_independent_across_environments() {
     let mut hub = Hub(Ok(HubResponse::Thread(None)), vec![], None);
     pane.switch_thread("local".into(), None, Some("p1".into()), &mut hub)
         .unwrap();
-    pane.composer.set_draft("local new thread draft");
+    pane.handle_paste("local new thread draft");
 
     pane.switch_thread("remote".into(), None, Some("p1".into()), &mut hub)
         .unwrap();
     assert!(pane.composer.text().is_empty());
-    pane.composer.set_draft("remote new thread draft");
+    pane.handle_paste("remote new thread draft");
     pane.apply_hub_event(HubEvent::ThreadUpdated(snapshot("remote")), &mut hub)
         .unwrap();
     assert!(pane.snapshot.is_none());
@@ -184,6 +202,7 @@ fn an_empty_project_loads_its_root_from_the_target_environment() {
     let mut previous = snapshot("local");
     previous.meta.runtime_mode = RuntimeMode::ApprovalRequired;
     pane.apply_snapshot(previous);
+    pane.models = vec![catalog_entry("local")];
     let remote = SidebarProjectNode {
         env_id: "remote".into(),
         id: "p1".into(),
@@ -201,5 +220,6 @@ fn an_empty_project_loads_its_root_from_the_target_environment() {
         .unwrap();
     let spec = hub.2.unwrap();
     assert_eq!(spec.project_root, "/work/remote-project");
+    assert_eq!(spec.model.unwrap().instance_id, "remote");
     assert_eq!(spec.runtime_mode, RuntimeMode::ApprovalRequired);
 }

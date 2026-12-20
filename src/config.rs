@@ -5,6 +5,7 @@
 //! Remote `Environment` bearer tokens are never stored here; they belong in the OS
 //! keychain (with a `0600` credential file fallback on headless Linux/WSL).
 
+use crate::keybindings::{CompiledShortcuts, ShortcutsConfig};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,11 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub mouse: bool,
     pub sidebar_width: u16,
+    pub side_chat_width: u16,
     pub narrow_sidebar_cols: u16,
+    pub narrow_side_chat_cols: u16,
     pub narrow_diff_cols: u16,
+    pub shortcuts: ShortcutsConfig,
     pub environments: Vec<RemoteEnvironmentConfig>,
 }
 
@@ -34,14 +38,21 @@ impl Default for Config {
         Self {
             mouse: true,
             sidebar_width: 30,
+            side_chat_width: 48,
             narrow_sidebar_cols: 100,
+            narrow_side_chat_cols: 100,
             narrow_diff_cols: 140,
+            shortcuts: ShortcutsConfig::default(),
             environments: Vec::new(),
         }
     }
 }
 
 impl Config {
+    pub fn compiled_shortcuts(&self) -> CompiledShortcuts {
+        CompiledShortcuts::from_config(&self.shortcuts)
+    }
+
     pub fn default_path() -> Option<PathBuf> {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.is_empty()

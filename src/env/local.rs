@@ -407,7 +407,13 @@ impl Environment for LocalEnvironment {
 
     fn create_thread(&mut self, spec: &CreateThreadSpec) -> Result<String, EnvironmentError> {
         let workspace_strategy = match &spec.workspace {
-            WorkspaceTarget::CurrentCheckout => json!({"type": "root"}),
+            WorkspaceTarget::CurrentCheckout => {
+                let mut obj = json!({"type": "root"});
+                if let Some(branch) = spec.branch.as_deref().filter(|b| !b.is_empty()) {
+                    obj["branch"] = json!(branch);
+                }
+                obj
+            }
             WorkspaceTarget::NewWorktree {
                 base_ref,
                 branch_name,
@@ -475,10 +481,122 @@ impl Environment for LocalEnvironment {
             })
     }
 
+    fn create_side_chat(&mut self, spec: &CreateSideChatSpec) -> Result<String, EnvironmentError> {
+        if spec.parent_thread_id.trim().is_empty() {
+            return Err(EnvironmentError::Rejected(
+                "Side chats require a saved parent Thread.".into(),
+            ));
+        }
+        // Native T3 Code v0.1.13 side chat creation protocol (`EnvironmentCommands.forkSideChat`).
+        let title = spec
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                spec.prompt
+                    .lines()
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("Side chat");
+
+        let is_retry = spec
+            .target_thread_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let target_thread_id = match spec
+            .target_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(existing) => existing.to_owned(),
+            None => {
+                let target_thread_id = command_id();
+                self.command(json!({
+                    "type": "thread.fork",
+                    "commandId": command_id(),
+                    "createdBy": "user",
+                    "creationSource": "web",
+                    "sourceThreadId": spec.parent_thread_id,
+                    "targetThreadId": target_thread_id,
+                    "sourcePoint": { "type": "latest_stable" },
+                    "sideChat": true,
+                    "title": title,
+                    "createdAt": timestamp(),
+                }))?;
+                target_thread_id
+            }
+        };
+
+        // Once thread.fork succeeds, retain target_thread_id on any subsequent failure so the
+        // caller retries delivery against the SAME target without deleting or double-forking.
+        // Only on a retry (`is_retry`) with an authoritative missing/deleted/archived error do we
+        // emit `SideChatTargetMissing` so `+ New` does not stay wedged forever.
+        let map_err = |err: EnvironmentError| {
+            if is_retry && super::is_missing_thread_error(&err) {
+                EnvironmentError::SideChatTargetMissing {
+                    target_thread_id: target_thread_id.clone(),
+                    reason: err.to_string(),
+                }
+            } else {
+                EnvironmentError::SideChatPending {
+                    target_thread_id: target_thread_id.clone(),
+                    reason: err.to_string(),
+                }
+            }
+        };
+        if let Err(err) = self.set_runtime_mode(&target_thread_id, spec.runtime_mode) {
+            return Err(map_err(err));
+        }
+        if let Err(err) = self.set_interaction_mode(&target_thread_id, spec.interaction_mode) {
+            return Err(map_err(err));
+        }
+        let mut dispatch = json!({
+            "type": "message.dispatch",
+            "commandId": command_id(),
+            "createdBy": "user",
+            "creationSource": "web",
+            "threadId": target_thread_id,
+            "messageId": command_id(),
+            "text": spec.prompt,
+            "attachments": [],
+            "deliveryIntent": "auto",
+            "dispatchMode": { "type": "start_immediately" },
+            "titleSeed": title,
+        });
+        if let Some(model) = &spec.model {
+            let mut selection = json!({
+                "instanceId": model.instance_id,
+                "model": model.model,
+            });
+            if !model.options.is_empty() {
+                selection["options"] = json!(model.options);
+            }
+            dispatch["modelSelection"] = selection;
+        }
+        if let Err(err) = self.command(dispatch) {
+            return Err(map_err(err));
+        }
+        Ok(target_thread_id)
+    }
+
     fn send_message(
         &mut self,
         thread_id: &str,
         text: &str,
+    ) -> Result<SendResult, EnvironmentError> {
+        let mid = command_id();
+        self.send_message_with_id(thread_id, text, &mid)
+    }
+
+    fn send_message_with_id(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        client_message_id: &str,
     ) -> Result<SendResult, EnvironmentError> {
         let busy = self.thread_is_busy(thread_id)?;
         let dispatch_mode = if busy {
@@ -486,11 +604,16 @@ impl Environment for LocalEnvironment {
         } else {
             json!({"type": "start_immediately"})
         };
+        let message_id = if client_message_id.trim().is_empty() {
+            command_id()
+        } else {
+            client_message_id.to_owned()
+        };
         let value = self.command(json!({
             "type": "message.dispatch",
             "commandId": command_id(),
             "threadId": thread_id,
-            "messageId": command_id(),
+            "messageId": message_id,
             "text": text,
             "attachments": [],
             "deliveryIntent": "auto",
