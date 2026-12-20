@@ -19,9 +19,9 @@ pub(super) fn snowboarder(theme: Theme, width: u16, height: u16) -> Vec<Line<'st
     let gold = theme.warning_bold();
     let ink = theme.bold();
     vec![
-        Line::styled("          ▄██▄       ✦", ice),
-        Line::styled("        ▄██████▄", ice),
-        Line::styled("       ▐██▀▀▀▀██▌", ink),
+        Line::styled("          ▄█▄        ✦", ice),
+        Line::styled("        ▄█████▄", ice),
+        Line::styled("       ▐██▀▀▀██▌", ink),
         Line::from(vec![
             Span::styled("       ▐█ •", ink),
             Span::styled("▼", gold),
