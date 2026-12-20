@@ -73,6 +73,13 @@ impl ThreadPane {
             }
         }
 
+        if key.modifiers == KeyModifiers::ALT
+            && matches!(key.code, KeyCode::Char('r' | 'd'))
+            && self.review_delivery(key.code == KeyCode::Char('r'), client)
+        {
+            return Ok(());
+        }
+
         // 1b. Configurable navigation shortcuts (docs/plan/chat-navigation.md).
         if let Some(action) = self.shortcuts.match_action(key) {
             match action {

@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod actions;
+mod delivery;
 mod interaction;
 mod overlays;
 mod persistence;
@@ -301,6 +302,7 @@ impl ThreadPane {
             project_id: self.project_id.clone(),
         })?;
         if let HubResponse::Thread(Some(snap)) = resp {
+            self.reconcile_delivery(&snap.meta.thread_id, client);
             self.apply_snapshot(snap);
             self.maybe_report_focus_at_bottom(client);
         } else if let HubResponse::Error(err) = resp {
@@ -353,6 +355,7 @@ impl ThreadPane {
                 project_id: self.project_id.clone(),
             })? {
                 HubResponse::Thread(Some(snap)) => {
+                    self.reconcile_delivery(&snap.meta.thread_id, client);
                     self.apply_snapshot(snap);
                     self.maybe_report_focus_at_bottom(client);
                 }
@@ -633,6 +636,7 @@ impl ThreadPane {
 
         match subscription {
             HubResponse::Thread(Some(snap)) => {
+                self.reconcile_delivery(&snap.meta.thread_id, client);
                 self.apply_snapshot(snap);
                 self.maybe_report_focus_at_bottom(client);
             }

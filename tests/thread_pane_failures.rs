@@ -223,3 +223,59 @@ fn an_empty_project_loads_its_root_from_the_target_environment() {
     assert_eq!(spec.model.unwrap().instance_id, "remote");
     assert_eq!(spec.runtime_mode, RuntimeMode::ApprovalRequired);
 }
+
+#[test]
+fn lost_reply_requires_explicit_review_in_both_composers() {
+    #[derive(Default)]
+    struct LostReply(Vec<String>);
+    impl HubClient for LostReply {
+        fn request(&mut self, req: HubRequest) -> Result<HubResponse, String> {
+            match req {
+                HubRequest::ThreadCommand(ThreadCommand::SendMessage {
+                    client_message_id, ..
+                }) => {
+                    self.0.push(client_message_id.unwrap());
+                    Err("lost reply".into())
+                }
+                HubRequest::ReconcileSend {
+                    client_message_id, ..
+                } => {
+                    assert_eq!(Some(&client_message_id), self.0.last());
+                    Err("offline".into())
+                }
+                _ => Ok(HubResponse::Ok),
+            }
+        }
+        fn poll_event(&mut self, _: Duration) -> Result<Option<HubEvent>, String> {
+            Ok(None)
+        }
+    }
+    for side in [false, true] {
+        let mut p = pane();
+        let mut hub = LostReply::default();
+        p.side_chat.focused = side;
+        p.side_chat.open = side;
+        p.side_chat.selected_id = side.then(|| "child".to_owned());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let restore = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::ALT);
+        p.handle_paste("original");
+        p.handle_key(enter, &mut hub).unwrap();
+        assert_eq!(hub.0.len(), 1);
+        p.handle_paste("new draft");
+        p.handle_key(enter, &mut hub).unwrap();
+        p.handle_key(restore, &mut hub).unwrap();
+        assert_eq!(hub.0.len(), 1);
+        let composer = if side {
+            &mut p.side_chat.composer
+        } else {
+            &mut p.composer
+        };
+        assert_eq!(composer.text(), "new draft");
+        composer.composer.set_text("");
+        p.handle_key(restore, &mut hub).unwrap();
+        assert_eq!(hub.0.len(), 1);
+        p.handle_key(enter, &mut hub).unwrap();
+        assert_eq!(hub.0.len(), 2);
+        assert_ne!(hub.0[0], hub.0[1]);
+    }
+}

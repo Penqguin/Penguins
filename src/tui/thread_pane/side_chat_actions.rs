@@ -185,6 +185,7 @@ impl ThreadPane {
         })?;
         match resp {
             HubResponse::Thread(Some(snap)) => {
+                self.reconcile_delivery(&snap.meta.thread_id, client);
                 self.side_chat.apply_snapshot(snap);
                 self.sync_side_request_card();
             }
@@ -669,18 +670,11 @@ impl ThreadPane {
                     let options = self.side_chat.composer.new_options.clone();
                     return self.create_side_chat_and_send(prompt, options, client);
                 };
-                let req = ThreadCommand::SendMessage {
-                    env_id: self.env_id.clone(), thread_id: sid.clone(), text: prompt.clone(),
-                    client_message_id: Some(crate::env::generate_client_message_id()),
-                };
-                match client.request(HubRequest::ThreadCommand(req)) {
-                    Ok(HubResponse::SendOutcome(SendOut::Unconfirmed { reason, .. })) => {
-                        if self.side_chat.composer.text().trim().is_empty() {
-                            self.side_chat.composer.restore_last_draft(&prompt);
-                        }
-                        self.set_toast(format!("Unconfirmed side send (verify first): {reason}"));
-                    }
-                    Ok(HubResponse::SendOutcome(SendOut::Rejected { reason } | SendOut::PreWriteFailed { reason }))
+                match self.dispatch_prompt(&sid, &prompt, client) {
+                    Ok(HubResponse::SendOutcome(SendOut::Unconfirmed { .. })) => {}
+                    Ok(HubResponse::SendOutcome(
+                        SendOut::Rejected { reason } | SendOut::PreWriteFailed { reason },
+                    ))
                     | Ok(HubResponse::Error(reason)) => {
                         self.side_chat.composer.restore_last_draft(&prompt);
                         self.set_toast(format!("Side chat send failed (draft kept): {reason}"));

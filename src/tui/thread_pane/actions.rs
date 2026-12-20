@@ -88,23 +88,8 @@ impl ThreadPane {
                     return self.create_thread_and_send(prompt, options, client);
                 };
                 self.scroll_to_bottom(client);
-                let client_message_id = crate::env::generate_client_message_id();
-                match client.request(HubRequest::ThreadCommand(ThreadCommand::SendMessage {
-                    env_id: self.env_id.clone(),
-                    thread_id: tid.clone(),
-                    text: prompt.clone(),
-                    client_message_id: Some(client_message_id),
-                })) {
-                    Ok(HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
-                        reason, ..
-                    })) => {
-                        if self.composer.text().trim().is_empty() {
-                            self.composer.restore_last_draft(&prompt);
-                        }
-                        self.set_toast(format!(
-                            "Unconfirmed send (may have arrived; verify before retry): {reason}"
-                        ));
-                    }
+                match self.dispatch_prompt(&tid, &prompt, client) {
+                    Ok(HubResponse::SendOutcome(SendDispatchResult::Unconfirmed { .. })) => {}
                     Ok(HubResponse::SendOutcome(
                         SendDispatchResult::Rejected { reason }
                         | SendDispatchResult::PreWriteFailed { reason },
