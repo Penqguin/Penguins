@@ -27,4 +27,25 @@ fn completion_uses_dispatch_names_and_project_availability() {
     assert!(
         matches!(parse("/project"), Intent::Command(entry, "") if entry.command == Command::Project)
     );
+    assert!(
+        matches!(parse("/activity"), Intent::Command(entry, "") if entry.command == Command::Activity)
+    );
+    assert!(
+        matches!(parse("/activity   "), Intent::Command(entry, "") if entry.command == Command::Activity)
+    );
+    assert!(
+        matches!(parse("/activity project:beta is:blocked"), Intent::Command(entry, "project:beta is:blocked") if entry.command == Command::Activity)
+    );
+    let activity = matching("/activity", true);
+    assert_eq!(activity.len(), 1);
+    assert_eq!(activity[0].command, Command::Activity);
+    assert!(activity[0].runs_immediately());
+    assert!(activity[0].has_argument());
+    assert!(activity[0].accepts(""));
+    assert!(activity[0].accepts("project:beta is:blocked"));
+    assert!(matching("/activity", false).is_empty());
+    assert!(parse("/activity").available(true));
+    assert!(!parse("/activity").available(false));
+    assert!(!parse("/activity   ").available(false));
+    assert!(parse("/activity is:blocked").available(false));
 }

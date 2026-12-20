@@ -107,7 +107,7 @@ pub fn list_active_shell_jobs<R: TmuxRunner + ?Sized>(
         "-t",
         &exact_session,
         "-F",
-        "#{@penguins_thread_id}",
+        "#{window_id}\t#{@penguins_thread_id}",
     ])?;
     if !windows.success {
         return Err(if windows.stderr.is_empty() {
@@ -116,10 +116,14 @@ pub fn list_active_shell_jobs<R: TmuxRunner + ?Sized>(
             windows.stderr
         });
     }
-    if !windows.stdout.lines().any(|id| id == thread_id) {
+    let Some(window) = windows.stdout.lines().find_map(|line| {
+        let mut parts = line.split('\t');
+        let win_id = parts.next()?.trim();
+        let tid = parts.next().unwrap_or_default().trim();
+        (!win_id.is_empty() && tid == thread_id).then(|| win_id.to_owned())
+    }) else {
         return Ok(Vec::new());
-    }
-    let window = format!("={session}:=thread-{thread_id}");
+    };
     let output = runner.run(&["list-panes", "-t", &window, "-F", "#{pane_current_command}"])?;
     if !output.success {
         return Err(if output.stderr.is_empty() {

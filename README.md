@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/mascot.svg" width="192" alt="Penguins snowboarding mascot" />
+</p>
+
 # Penguins
 
 Penguins brings T3 Code chat to the terminal with a Codex-style TUI. The first version connects to T3 Code on the same Mac.
@@ -29,27 +33,52 @@ The TUI resumes threads, renders Markdown replies and tool activity directly int
 
 - **Send & compose**: `Enter` sends a message (or queues a follow-up while a turn is running). `Shift+Enter`, `Alt+Enter`, or `Ctrl+J` inserts a newline. `↑` / `↓` cycles through prompt history while preserving any unsent draft. `//` sends a literal leading slash.
 - **Popups & mentions**: Type `/` for command suggestions (`Enter` runs zero-argument commands immediately, `Tab` completes). Type `$` to search skills from T3 Code and local skill directories (`~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, and repo `.agents`/`.codex`/`.claude` folders) and insert `$skill`. Type `@` to fuzzy-search workspace files and insert `@path`. Press `Ctrl+P` to open command mode while keeping your draft.
-- **Overlays & navigation**: `Ctrl+T` (or `/threads` / `/resume`) opens a searchable thread switcher. `/skills` opens a searchable skill browser to insert `$skill`. `/project` opens the project picker (and opens automatically from an unfamiliar directory, with an action to register the current folder). `Ctrl+O` (or `/activity`) opens a full-screen scrollable tool & command activity inspector.
+- **Overlays & navigation**: `Ctrl+F` (or `/threads` / `/resume`) opens a searchable thread switcher. `/skills` opens a searchable skill browser to insert `$skill`. `/project` opens the project picker (and opens automatically from an unfamiliar directory, with an action to register the current folder). `Ctrl+O` (or `/activity`) opens the scrollable tool & command activity split; `/activity <filters>` opens `/tree` pre-filtered to inspect cross-project activity and open owning threads (or a Side chat beside its parent).
 - **Models**: `/model` opens the model picker. Use `/model provider/model` to select directly. With no active thread, the choice applies to the next thread you start. The footer shows the selected model and the conversation's context usage when T3 Code reports it.
 - **Turn & session control**: Press `Esc` (or `/stop`) while a turn is running to interrupt it. `Ctrl+L` (or `/clear`) clears the display and redraws the header card. `Ctrl+C` clears non-empty input or quits on double press; `Ctrl+D` exits on an empty composer. Type `/help` for the full command list or `/status` for session details.
 
-Penguins streams replies and turn activity from T3 Code v0.1.13 over a local WebSocket. When a reply pauses for an approval or question, Penguins opens an inline decision/question card automatically when the composer is empty—or shows a banner above your draft so pressing `Enter` or `/requests` opens it without losing your text. Drafts stay with their threads when you switch and last until you exit Penguins. If Penguins can't open a live connection before sending, it uses the host CLI to display the completed reply.
+Penguins streams replies and turn activity from T3 Code v0.1.13 over a local WebSocket. When a reply pauses for an approval or question, Penguins opens an inline decision/question card automatically when the composer is empty—or shows a banner above your draft so pressing `Enter` or `/requests` opens it without losing your text. Drafts stay with their Environment and Thread when you switch and are persisted across restarts in `~/.local/state/penguins/state.json` (or `$XDG_STATE_HOME/penguins/state.json` / `$PENGUINS_STATE_PATH`). If receipt is uncertain, Penguins rechecks receipt by message ID and leaves retry to you. In an existing chat, use `Alt+R` to restore the prompt into an empty composer or `Alt+D` to dismiss the warning. Check the transcript first. Sending again can duplicate work.
 
 Closing Penguins leaves any active turn running in T3 Code; queued follow-ups held by `/stop` stay on hold until resumed in T3 Code.
 
 ## Terminal interface
 
 - The terminal's normal scrollback holds the session header card (`🐧 Penguins`), user prompts (`›`), Markdown assistant replies (`•`), and completed tool/command/file-change activity cells.
-- While a turn runs, a dynamic bottom-pane bar shows a spinner, shimmering current activity, elapsed timer, and `esc to interrupt`, above a hairline-framed `›` composer and split contextual footer.
-- All color styling uses the terminal's palette with a cyan accent and amber request highlights, and degrades cleanly to plain text with `NO_COLOR`.
+- While a turn runs, the Thread header shows a penguin waddling back and forth or a compact spinner in narrow panes. The bottom bar shows current activity, elapsed time, and `esc to interrupt`, above a hairline-framed `›` composer and split contextual footer.
+- The interface uses the terminal’s palette with cyan accents and amber request highlights. The snowboarder uses the logo’s colors and switches to monochrome with `NO_COLOR`.
 
-## Thread behavior
+## Thread and navigation behavior
 
-- From a registered project folder, resume the project's most recent thread. Provide explicit actions to switch threads (`Ctrl+T`, `/threads`, `/resume`, `/thread <n>`) or start a new one (`/new`). In a project with no threads, open an empty composer for the first message.
-- From an unfamiliar folder, open the interactive project picker and offer an explicit action to add the current folder.
+- Plain launch, including reattachment, opens a fresh **New chat**. Pass `--resume` to restore the previous workspace view.
+- Startup, `/new`, and Sidebar `n` share a welcome screen with a focused Composer and selectors for Project, model, reasoning, branch, and worktree. Defaults are remembered per Project, unsent Drafts are kept separate, and a Thread is created only on first send.
+- Each Penguins window owns one recoverable left **Sidebar** (`Ctrl+S` / `/sidebar`). Visibility and width are remembered per window. Switching Threads replaces only the focused (or last focused) chat pane so manual tmux splits and neighboring panes survive (see [ADR-0009](docs/adr/0009-preserve-window-layout-when-switching-threads.md)).
+- **Running** groups live jobs by project, including work in a side chat or subagent. **Unsettled** lists other open chats and chats needing attention across projects. Expand **Settled** to browse history.
+- Press `/` in the sidebar or tree (or run `/activity <filters>`) to search titles, projects and branches. Combine text with filters such as `project:<name>`, `branch:<name>`, `is:running`, `is:blocked`, `is:unread`, `is:failed`, `is:deferred`, `is:side`, `is:subagent`, `is:unsettled` or `is:settled`. Press `Esc` to clear the search.
+- The right **Side chat sidebar** (`Ctrl+G` / `/side`, `Alt+N` / `/side new`) keeps the parent Thread visible beside one selected native T3 Side chat with a compact sibling switcher, independent Composer, Transcript, activity, scroll position, and Draft. Unread and attention indicators remain visible even when collapsed, and incoming events never steal keyboard focus.
+- `/tree` (`Ctrl+T`) opens a full-screen searchable, collapsible hierarchy across Projects with live Attention states and distinct `[Side chat]` and `[Subagent]` labels. Selecting a Side chat opens its parent alongside it.
+- On narrow terminals, the left Sidebar and right Side chat sidebar render as temporary overlays (press `Esc` or `focus_left` to reveal the parent) and restore preferred widths and visibility when space returns.
 - Enter sends a message to an idle thread or queues a follow-up during an active turn. Mark the follow-up as queued once T3 Code confirms receipt.
 - When T3 Code needs an approval or an answer, show the request inline and focus its response card. Preserve any unsent draft and restore it after the request is resolved.
 - Closing Penguins leaves the turn running in T3 Code. Reopening the thread in an interactive terminal recovers its transcript and run status and resumes live replies. Use `Esc` or `/stop` to interrupt a turn.
+
+### Configurable shortcuts
+
+Override any navigation shortcut under `[shortcuts]` in `~/.config/penguins/config.toml`:
+
+```toml
+[shortcuts]
+sidebar = "Ctrl+S"       # /sidebar
+side_chat = "Ctrl+G"     # /side
+new_side_chat = "Alt+N"  # /side new
+threads = "Ctrl+F"       # /threads
+tree = "Ctrl+T"          # /tree
+focus_left = "Alt+Left"
+focus_right = "Alt+Right"
+```
+
+Wide New chat views show a pixel-art snowboarding penguin when there is room above the controls.
+
+See the [five-phase execution roadmap](docs/plan/roadmap.md).
 
 ## Verification before release
 

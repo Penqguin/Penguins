@@ -10,12 +10,16 @@ use penguins::env::local::LocalEnvironment;
 use penguins::hub::client::UnixSocketHubClient;
 use penguins::hub::server::HubServer;
 use penguins::hub::{is_hub_running, socket_path};
-use penguins::protocol::{HubClient, HubRequest, HubResponse};
+use penguins::protocol::{
+    HubClient, HubRequest, HubResponse, SidebarAction, SidebarProjectNode, SidebarSnapshot,
+    SidebarThreadNode,
+};
+use penguins::state::{LastWorkspaceView, WorkspaceState};
 use penguins::terminal_text;
-use penguins::tmux::RealTmux;
 use penguins::tmux::layout::{LaunchTarget, RegisteredProject, TmuxLayout, resolve_launch_target};
 use penguins::tmux::shell::posix_quote;
-use penguins::tui::{run_sidebar_loop, run_standalone, run_thread_pane_loop};
+use penguins::tmux::{RealTmux, TmuxRunner};
+use penguins::tui::{run_sidebar_loop, run_standalone, run_thread_pane_loop_scoped};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
@@ -48,6 +52,7 @@ enum CliAction {
         env_id: String,
         thread_id: Option<String>,
         project_id: Option<String>,
+        scope: Option<String>,
     },
 }
 
@@ -181,6 +186,7 @@ fn parse_thread_args(args: &[String]) -> Result<CliAction, String> {
     let mut env_id = "local".to_owned();
     let mut thread_id = None;
     let mut project_id = None;
+    let mut scope = None;
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
@@ -221,6 +227,14 @@ fn parse_thread_args(args: &[String]) -> Result<CliAction, String> {
                 );
                 idx += 2;
             }
+            "--scope" => {
+                scope = Some(
+                    args.get(idx + 1)
+                        .ok_or_else(|| "Missing value after --scope.".to_owned())?
+                        .clone(),
+                );
+                idx += 2;
+            }
             other => return Err(format!("Unknown __thread argument `{other}`.")),
         }
     }
@@ -231,6 +245,7 @@ fn parse_thread_args(args: &[String]) -> Result<CliAction, String> {
         env_id,
         thread_id,
         project_id,
+        scope,
     })
 }
 
@@ -303,6 +318,183 @@ fn spawn_hub_if_needed(
     ))
 }
 
+fn thread_exists_in_nodes(nodes: &[SidebarThreadNode], target_id: &str) -> bool {
+    nodes.iter().any(|n| {
+        (n.meta.thread_id == target_id && n.meta.is_top_level())
+            || thread_exists_in_nodes(&n.children, target_id)
+    })
+}
+
+fn validate_cold_resume_view(
+    saved: Option<&LastWorkspaceView>,
+    snapshot: &SidebarSnapshot,
+) -> (String, Option<String>, Option<String>) {
+    let Some(last) = saved else {
+        return ("local".to_owned(), None, None);
+    };
+    let env_valid = last.env_id.is_empty()
+        || snapshot.environments.is_empty()
+        || snapshot.environments.iter().any(|e| e.id == last.env_id);
+    if !env_valid {
+        return ("local".to_owned(), None, None);
+    }
+    let env_id = if last.env_id.is_empty() {
+        "local".to_owned()
+    } else {
+        last.env_id.clone()
+    };
+    let env_projects: Vec<&SidebarProjectNode> = snapshot
+        .projects
+        .iter()
+        .filter(|p| p.env_id == env_id)
+        .collect();
+    let project_id = last
+        .project_id
+        .as_deref()
+        .filter(|pid| env_projects.iter().any(|p| p.id == *pid))
+        .map(str::to_owned);
+    let thread_id = last
+        .thread_id
+        .as_deref()
+        .filter(|tid| {
+            env_projects
+                .iter()
+                .any(|p| thread_exists_in_nodes(&p.threads, tid))
+        })
+        .map(str::to_owned);
+    (env_id, project_id, thread_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_tmux_launch<R: TmuxRunner>(
+    cwd: &Path,
+    project: Option<&str>,
+    resume: bool,
+    tmux_socket: Option<&str>,
+    session: &str,
+    hub_socket: &Path,
+    config: &Config,
+    saved_state: &WorkspaceState,
+    exe: &str,
+    sidebar_cmd_override: Option<&str>,
+    client: &mut dyn HubClient,
+    layout: &TmuxLayout<R>,
+) -> Result<(), String> {
+    let already_running = layout.has_session();
+    // Live `--resume` attaches directly to the surviving tmux layout without reading global
+    // `last_workspace`, selecting any window, recovering sidebars, or sending any switch event.
+    if already_running && resume {
+        return Ok(());
+    }
+
+    let snapshot = match client.request(HubRequest::GetSidebarSnapshot) {
+        Ok(HubResponse::Sidebar(snap)) => snap,
+        _ => SidebarSnapshot::default(),
+    };
+    let registered: Vec<RegisteredProject> = snapshot
+        .projects
+        .iter()
+        .filter(|p| p.env_id == "local")
+        .map(|p| RegisteredProject {
+            id: p.id.clone(),
+            root: PathBuf::from(&p.workspace_root),
+        })
+        .collect();
+
+    let scope = WorkspaceState::tmux_scope_key(tmux_socket, session);
+    let launch_target = resolve_launch_target(cwd, project, resume, &registered);
+    // Saved view is consulted ONLY during cold reconstruction (`!already_running && resume`),
+    // scoped to this `(tmux_socket, session)`, and validated against the live snapshot.
+    let (initial_env_id, initial_project_id, initial_thread_id) = if !already_running && resume {
+        let (env_id, valid_proj, valid_thread) =
+            validate_cold_resume_view(saved_state.last_workspace_for_scope(&scope), &snapshot);
+        let project_id = valid_proj.or_else(|| registered.first().map(|p| p.id.clone()));
+        (env_id, project_id, valid_thread)
+    } else {
+        let project_id = match &launch_target {
+            LaunchTarget::Project(pid) => Some(pid.clone()),
+            LaunchTarget::Resume => registered.first().map(|p| p.id.clone()),
+        };
+        ("local".to_owned(), project_id, None)
+    };
+
+    let project_flag = initial_project_id
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!(" --project {}", posix_quote(p)))
+        .unwrap_or_default();
+    let thread_flag = initial_thread_id
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(|t| format!(" --thread {}", posix_quote(t)))
+        .unwrap_or_default();
+
+    let quoted_exe = posix_quote(exe);
+    let quoted_socket = posix_quote(&hub_socket.to_string_lossy());
+    let sidebar_cmd = sidebar_cmd_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{quoted_exe} __sidebar --socket {quoted_socket}"));
+    let thread_cmd = format!(
+        "{quoted_exe} __thread --socket {quoted_socket} --pane-id browse --env {}{project_flag}{thread_flag} --scope {}",
+        posix_quote(&initial_env_id),
+        posix_quote(&scope),
+    );
+
+    let had_browse_window = already_running && layout.has_browse_window();
+    let browse_win_key = WorkspaceState::scoped_window_key(tmux_socket, session, "browse");
+    let browse_sidebar_visible = saved_state.window_sidebar_is_visible(&browse_win_key);
+    let browse_sidebar_width =
+        saved_state.window_sidebar_width_or(&browse_win_key, config.sidebar_width);
+    layout.ensure_browse_window_with_sidebar(
+        cwd,
+        &sidebar_cmd,
+        &thread_cmd,
+        browse_sidebar_width,
+        browse_sidebar_visible,
+    )?;
+
+    if already_running {
+        // Plain reattach resolves `browse` by `@penguins_window_role` to its actual `@window_id`
+        // (even if renamed) and checks selection errors BEFORE any mutation.
+        let browse_win_id = layout
+            .browse_window_id()
+            .ok_or_else(|| "Browse window not found in tmux session.".to_owned())?;
+        layout.select_window_id(&browse_win_id)?;
+        if had_browse_window {
+            let expected_visible = layout
+                .window_sidebar_visible(Some(&browse_win_id))
+                .unwrap_or(browse_sidebar_visible);
+            if expected_visible
+                && layout
+                    .sidebar_pane_in_window(Some(&browse_win_id))
+                    .is_none()
+            {
+                let width = layout
+                    .window_sidebar_width(Some(&browse_win_id))
+                    .unwrap_or(browse_sidebar_width);
+                layout.ensure_sidebar_in_window(Some(&browse_win_id), cwd, &sidebar_cmd, width)?;
+            }
+            client.request(HubRequest::BindClientWindow {
+                window_id: Some(browse_win_id),
+                tmux_pane_id: None,
+            })?;
+            let target_project_id = match &launch_target {
+                LaunchTarget::Project(pid) => pid.clone(),
+                LaunchTarget::Resume => {
+                    registered.first().map(|p| p.id.clone()).unwrap_or_default()
+                }
+            };
+            // Always open welcome New chat on plain reattach; never force Sidebar visible.
+            client.request(HubRequest::SidebarAction(SidebarAction::NewThread {
+                env_id: "local".into(),
+                project_id: target_project_id,
+            }))?;
+        }
+    }
+
+    Ok(())
+}
+
 fn run_launch(
     project: Option<String>,
     resume: bool,
@@ -316,57 +508,35 @@ fn run_launch(
     if no_tmux || !tmux_available() {
         let env = LocalEnvironment::discover().map_err(|e| e.to_string())?;
         let target_root = project.or_else(|| Some(cwd.to_string_lossy().into_owned()));
-        return run_standalone(Box::new(env), config, target_root);
+        return run_standalone(Box::new(env), config, target_root, resume);
     }
 
     let hub_socket = socket_path(tmux_socket.as_deref(), &session)?;
     spawn_hub_if_needed(&hub_socket, &session, tmux_socket.as_deref())?;
 
     let mut client = UnixSocketHubClient::connect(&hub_socket)?;
-    let registered: Vec<RegisteredProject> = match client.request(HubRequest::ListProjects {
-        env_id: "local".into(),
-    }) {
-        Ok(HubResponse::Projects(projects)) => projects
-            .into_iter()
-            .map(|p| RegisteredProject {
-                id: p.id,
-                root: PathBuf::from(p.workspace_root),
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-
-    let launch_target = resolve_launch_target(&cwd, project.as_deref(), resume, &registered);
-    let project_flag = match &launch_target {
-        LaunchTarget::Project(project_id) => {
-            format!(" --project {}", posix_quote(project_id))
-        }
-        LaunchTarget::Resume => String::new(),
-    };
-
+    let saved_state = WorkspaceState::load_default();
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "penguins".to_owned());
-    let quoted_exe = posix_quote(&exe);
-    let quoted_socket = posix_quote(&hub_socket.to_string_lossy());
-    let sidebar_cmd = format!("{quoted_exe} __sidebar --socket {quoted_socket}");
-    let thread_cmd = format!(
-        "{quoted_exe} __thread --socket {quoted_socket} --pane-id browse --env local{project_flag}"
-    );
-
     let runner = RealTmux {
-        socket: tmux_socket,
+        socket: tmux_socket.clone(),
     };
-    let layout = TmuxLayout::new(runner, session);
-    let already_running = layout.has_session();
-    layout.ensure_browse_window(&cwd, &sidebar_cmd, &thread_cmd, config.sidebar_width)?;
-
-    if already_running && let LaunchTarget::Project(project_id) = &launch_target {
-        let _ = client.request(HubRequest::FocusProject {
-            env_id: "local".into(),
-            project_id: project_id.clone(),
-        });
-    }
+    let layout = TmuxLayout::new(runner, session.clone());
+    prepare_tmux_launch(
+        &cwd,
+        project.as_deref(),
+        resume,
+        tmux_socket.as_deref(),
+        &session,
+        &hub_socket,
+        &config,
+        &saved_state,
+        &exe,
+        None,
+        &mut client,
+        &layout,
+    )?;
 
     let inside_tmux = std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
     layout.attach(inside_tmux)
@@ -397,11 +567,21 @@ fn run() -> Result<(), String> {
         } => {
             let config = Config::load_default();
             let env = LocalEnvironment::discover().map_err(|e| e.to_string())?;
+            let (remotes, warnings) =
+                penguins::env::remote::load_remote_environments(&config.environments);
+            for warning in warnings {
+                eprintln!("penguins: {}", terminal_text(&warning));
+            }
+            let mut environments: Vec<Box<dyn penguins::env::Environment>> =
+                Vec::with_capacity(1 + remotes.len());
+            environments.push(Box::new(env));
+            environments.extend(remotes);
             let runner = Box::new(RealTmux {
-                socket: tmux_socket,
+                socket: tmux_socket.clone(),
             });
-            let server = HubServer::new(socket, vec![Box::new(env)])
+            let server = HubServer::new(socket, environments)
                 .with_tmux(session, runner)
+                .with_tmux_socket(tmux_socket)
                 .with_sidebar_width(config.sidebar_width);
             server.run()
         }
@@ -416,16 +596,18 @@ fn run() -> Result<(), String> {
             env_id,
             thread_id,
             project_id,
+            scope,
         } => {
             let config = Config::load_default();
             let client = UnixSocketHubClient::connect(&socket)?;
-            run_thread_pane_loop(
+            run_thread_pane_loop_scoped(
                 Box::new(client),
                 config,
                 pane_id,
                 env_id,
                 thread_id,
                 project_id,
+                scope,
             )
         }
     }
@@ -440,3 +622,7 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "main_tests.rs"]
+mod tests;

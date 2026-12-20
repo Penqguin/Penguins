@@ -51,6 +51,11 @@ pub(super) fn is_snapshot_for(key: &str, item: &Value) -> bool {
         return false;
     }
     if key == SHELL_SUB_KEY {
+        // T3 also labels repository-identity patches as snapshots. Their empty
+        // thread list is not authoritative. Penguins doesn't consume identity metadata.
+        if item.get("resolvedRepositoryIdentityRoots").is_some() {
+            return false;
+        }
         [&item["snapshot"], &item["projection"]]
             .into_iter()
             .find(|projection| projection.is_object())
@@ -65,6 +70,18 @@ pub(super) fn is_snapshot_for(key: &str, item: &Value) -> bool {
             .zip(key.strip_prefix("thread:"))
             .is_some_and(|(actual, expected)| actual == expected)
     }
+}
+
+fn classify_exit_auth_aware(exit: &Value) -> Result<(), EnvironmentError> {
+    classify_rpc_exit(exit).map_err(|err| {
+        if matches!(err, EnvironmentError::Auth(_))
+            || crate::env::remote::is_auth_rejection(&err.to_string())
+        {
+            EnvironmentError::Auth(err.to_string())
+        } else {
+            err
+        }
+    })
 }
 
 impl LocalEnvironment {
@@ -134,6 +151,9 @@ impl LocalEnvironment {
             exit: None,
         };
         self.wait_for_response(tag, &mut waiter, Instant::now() + RPC_DEADLINE)?;
+        if let Some(exit) = waiter.exit {
+            classify_exit_auth_aware(&exit)?;
+        }
         if let Response::Snapshot {
             value: Some(snapshot),
             ..
@@ -143,9 +163,6 @@ impl LocalEnvironment {
                 self.cancel_request(&id);
             }
             return Ok(snapshot);
-        }
-        if let Some(exit) = waiter.exit {
-            classify_rpc_exit(&exit)?;
         }
         Err(EnvironmentError::Unconfirmed(format!(
             "`{tag}` ended before emitting a snapshot."
@@ -166,7 +183,10 @@ impl LocalEnvironment {
     }
 
     fn write_request(&mut self, frame: Value) -> Result<(), EnvironmentError> {
-        write_frame(&mut self.socket, frame).inspect_err(|_| self.mark_disconnected())
+        write_frame(&mut self.socket, frame).inspect_err(|_| {
+            self.socket_write_failed = true;
+            self.mark_disconnected();
+        })
     }
 
     fn cancel_request(&mut self, id: &str) {
@@ -194,6 +214,9 @@ impl LocalEnvironment {
                 )));
             }
             let result = self.read_response_batch(remaining, waiter);
+            if let Err(EnvironmentError::Auth(msg)) = result {
+                return Err(EnvironmentError::Auth(msg));
+            }
             if waiter.finished() {
                 // An acknowledged command or received snapshot survives unrelated write errors
                 // during the same batch. Transport state has already been marked disconnected.
@@ -245,6 +268,7 @@ impl LocalEnvironment {
             transport(err)
         })?;
         let mut ack_error = None;
+        let mut auth_error = None;
         let mut recover = Vec::new();
         for frame in RpcFrame::decode_many(&value) {
             // Read attribution before accepting an Exit, which retires its request ID.
@@ -288,10 +312,19 @@ impl LocalEnvironment {
                     }
                 }
                 RpcUpdate::Exit(exit) => {
+                    let is_auth_exit = if key.is_some()
+                        && let Err(EnvironmentError::Auth(msg)) = classify_exit_auth_aware(&exit)
+                    {
+                        auth_error.get_or_insert(EnvironmentError::Auth(msg));
+                        true
+                    } else {
+                        false
+                    };
                     if let Some(waiting) = waiting {
                         waiting.exit = Some(exit);
                     }
-                    if let Some(key) = key
+                    if !is_auth_exit
+                        && let Some(key) = key
                         && self.stream_exited(&key)
                     {
                         recover.push(key);
@@ -299,6 +332,13 @@ impl LocalEnvironment {
                 }
                 RpcUpdate::Event(event) => self.ingest_stream_item(None, &event, true),
             }
+        }
+        if ack_error.is_some() {
+            self.socket_write_failed = true;
+        }
+        if let Some(err) = auth_error {
+            self.mark_disconnected();
+            return Err(err);
         }
         if let Some(err) = ack_error {
             self.mark_disconnected();
@@ -348,6 +388,14 @@ mod tests {
     use serde_json::json;
     use std::net::TcpListener;
     use tungstenite::accept;
+
+    #[test]
+    fn empty_shell_is_authoritative_unless_it_only_resolves_repository_identity() {
+        let mut item = json!({"kind":"snapshot","snapshot":{"projects":[],"threads":[]}});
+        assert!(is_snapshot_for(SHELL_SUB_KEY, &item));
+        item["resolvedRepositoryIdentityRoots"] = json!(["/repo"]);
+        assert!(!is_snapshot_for(SHELL_SUB_KEY, &item));
+    }
 
     #[test]
     fn a_snapshot_wait_deadline_leaves_the_durable_stream_live() {

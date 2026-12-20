@@ -1,19 +1,22 @@
 //! Standalone `--no-tmux` fallback runner adapting a single [`Environment`] into [`HubClient`].
 //!
 //! # Contract
-//! Allows running Penguins' full alt-screen [`ThreadPane`] (including `Ctrl+T` / `/threads`
+//! Allows running Penguins' full alt-screen [`ThreadPane`] (including `Ctrl+F` / `/threads`
 //! switching, `NextBlocked`, inline ADR-0003 request rechecks, fail-closed clean worktree
 //! removal, fast-path `/new` pills, and OSC 52 copy) without spawning a Hub daemon or requiring
 //! `tmux` to be installed. Composes [`TriageEngine`] so standalone attention semantics stay
 //! identical to Hub mode.
 
 use crate::config::Config;
-use crate::env::{EnvEvent, Environment, EnvironmentError, ThreadShellRecord};
+use crate::env::{
+    EnvEvent, Environment, EnvironmentError, ThreadShellRecord, correlate_sent_message,
+};
 use crate::protocol::{
     EnvironmentKind, HubClient, HubEvent, HubRequest, HubResponse, RequestDispatchResult,
-    SidebarAction, ThreadCommand, ThreadSnapshotData,
+    SendDispatchResult, SidebarAction, ThreadCommand, ThreadSnapshotData,
 };
 use crate::requests::RequestState;
+use crate::state::WorkspaceState;
 use crate::tmux::layout::{LaunchTarget, RegisteredProject, resolve_launch_target};
 use crate::tmux::shell::{is_clean_worktree, remove_clean_local_worktree};
 use crate::triage::TriageEngine;
@@ -28,6 +31,7 @@ pub struct StandaloneHubClient {
     env: Box<dyn Environment>,
     triage: TriageEngine,
     subscribed_thread: Option<String>,
+    subscribed_side_thread: Option<String>,
     pending_events: VecDeque<HubEvent>,
 }
 
@@ -43,6 +47,7 @@ impl StandaloneHubClient {
             env,
             triage,
             subscribed_thread: None,
+            subscribed_side_thread: None,
             pending_events: VecDeque::new(),
         }
     }
@@ -56,10 +61,16 @@ impl StandaloneHubClient {
         }
     }
 
+    fn emit_sidebar_updated(&mut self) {
+        self.pending_events
+            .push_back(HubEvent::SidebarUpdated(self.triage.sidebar_snapshot()));
+    }
+
     fn refresh_shell(&mut self) -> Result<(), String> {
         let shell = self.env.fetch_shell().map_err(|e| e.to_string())?;
         let env_id = self.env.id().to_owned();
         self.triage.update_shell(&env_id, shell);
+        self.emit_sidebar_updated();
         Ok(())
     }
 
@@ -130,20 +141,129 @@ impl StandaloneHubClient {
                         thread_id,
                     })
                 }
-                Err(err) => Ok(HubResponse::Error(err.to_string())),
-            },
-            ThreadCommand::SendMessage {
-                thread_id, text, ..
-            } => match self.env.send_message(&thread_id, &text) {
-                Ok(_) => {
-                    if let Ok(mut snap) = self.env.fetch_thread(&thread_id) {
-                        self.overlay_attention(&mut snap);
-                        self.pending_events.push_back(HubEvent::ThreadUpdated(snap));
-                    }
-                    Ok(HubResponse::Ok)
+                Err(
+                    EnvironmentError::Unconfirmed(reason) | EnvironmentError::Transport(reason),
+                ) => {
+                    let _ = self.refresh_shell();
+                    Ok(HubResponse::CreateUnconfirmed {
+                        env_id: self.env.id().to_owned(),
+                        target_thread_id: None,
+                        reason,
+                    })
                 }
                 Err(err) => Ok(HubResponse::Error(err.to_string())),
             },
+            ThreadCommand::CreateSideChat(spec) => match self.env.create_side_chat(&spec) {
+                Ok(thread_id) => {
+                    let _ = self.refresh_shell();
+                    Ok(HubResponse::CreatedThread {
+                        env_id: self.env.id().to_owned(),
+                        thread_id,
+                    })
+                }
+                Err(EnvironmentError::SideChatPending {
+                    target_thread_id,
+                    reason,
+                }) => {
+                    let _ = self.refresh_shell();
+                    Ok(HubResponse::SideChatDeliveryFailed {
+                        env_id: self.env.id().to_owned(),
+                        target_thread_id,
+                        reason,
+                    })
+                }
+                Err(EnvironmentError::SideChatUnconfirmed {
+                    target_thread_id,
+                    reason,
+                }) => {
+                    if let Some(cid) = spec
+                        .client_message_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && let Ok(snap) = self.env.fetch_thread(&target_thread_id)
+                        && correlate_sent_message(&snap, cid)
+                    {
+                        let _ = self.refresh_shell();
+                        return Ok(HubResponse::CreatedThread {
+                            env_id: self.env.id().to_owned(),
+                            thread_id: target_thread_id,
+                        });
+                    }
+                    let _ = self.refresh_shell();
+                    Ok(HubResponse::CreateUnconfirmed {
+                        env_id: self.env.id().to_owned(),
+                        target_thread_id: Some(target_thread_id),
+                        reason,
+                    })
+                }
+                Err(
+                    EnvironmentError::Unconfirmed(reason) | EnvironmentError::Transport(reason),
+                ) => {
+                    let _ = self.refresh_shell();
+                    Ok(HubResponse::CreateUnconfirmed {
+                        env_id: self.env.id().to_owned(),
+                        target_thread_id: spec.target_thread_id,
+                        reason,
+                    })
+                }
+                Err(EnvironmentError::SideChatTargetMissing {
+                    target_thread_id,
+                    reason,
+                }) => {
+                    let _ = self.refresh_shell();
+                    Ok(HubResponse::SideChatTargetMissing {
+                        env_id: self.env.id().to_owned(),
+                        target_thread_id,
+                        reason,
+                    })
+                }
+                Err(err) => Ok(HubResponse::Error(err.to_string())),
+            },
+            ThreadCommand::SendMessage {
+                env_id,
+                thread_id,
+                text,
+                client_message_id,
+            } => {
+                let message_id = client_message_id
+                    .filter(|id| !id.trim().is_empty())
+                    .unwrap_or_else(crate::env::generate_client_message_id);
+                match self
+                    .env
+                    .send_message_with_id(&thread_id, &text, &message_id)
+                {
+                    Ok(res) => {
+                        if let Ok(mut snap) = self.env.fetch_thread(&thread_id) {
+                            self.overlay_attention(&mut snap);
+                            self.pending_events.push_back(HubEvent::ThreadUpdated(snap));
+                        }
+                        Ok(HubResponse::SendOutcome(SendDispatchResult::Accepted {
+                            thread_id: res.thread_id,
+                            run_id: res.run_id,
+                            client_message_id: message_id,
+                            queued: res.queued,
+                        }))
+                    }
+                    Err(EnvironmentError::Unavailable(reason) | EnvironmentError::Auth(reason)) => {
+                        Ok(HubResponse::SendOutcome(
+                            SendDispatchResult::PreWriteFailed { reason },
+                        ))
+                    }
+                    Err(
+                        EnvironmentError::Rejected(reason) | EnvironmentError::Unsupported(reason),
+                    ) => Ok(HubResponse::SendOutcome(SendDispatchResult::Rejected {
+                        reason,
+                    })),
+                    Err(err) => Ok(HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
+                        env_id,
+                        thread_id,
+                        client_message_id: message_id,
+                        text,
+                        reason: err.to_string(),
+                    })),
+                }
+            }
             ThreadCommand::InterruptTurn {
                 thread_id,
                 run_id,
@@ -256,10 +376,12 @@ impl StandaloneHubClient {
                 request_id,
             } => {
                 self.triage.defer_request(&env_id, &thread_id, &request_id);
+                self.emit_sidebar_updated();
                 Ok(HubResponse::Ok)
             }
             ThreadCommand::ReportFocusAtBottom { env_id, thread_id } => {
                 self.triage.report_focus_at_bottom(&env_id, &thread_id);
+                self.emit_sidebar_updated();
                 Ok(HubResponse::Ok)
             }
             ThreadCommand::OpenCompanionShell { .. } | ThreadCommand::OpenActivitySplit { .. } => {
@@ -306,10 +428,18 @@ impl HubClient for StandaloneHubClient {
                 Ok(HubResponse::Sidebar(self.triage.sidebar_snapshot()))
             }
             HubRequest::SubscribeThread { thread_id, .. } => {
-                if self.subscribed_thread != thread_id
-                    && let Some(prev) = self.subscribed_thread.take()
-                {
-                    let _ = self.env.unsubscribe_thread(&prev);
+                if self.subscribed_thread != thread_id {
+                    if let Some(prev_side) = self.subscribed_side_thread.take()
+                        && thread_id.as_deref() != Some(prev_side.as_str())
+                        && self.subscribed_thread.as_deref() != Some(prev_side.as_str())
+                    {
+                        let _ = self.env.unsubscribe_thread(&prev_side);
+                    }
+                    if let Some(prev) = self.subscribed_thread.take()
+                        && thread_id.as_deref() != Some(prev.as_str())
+                    {
+                        let _ = self.env.unsubscribe_thread(&prev);
+                    }
                 }
                 if let Some(tid) = thread_id {
                     if let Err(err) = self.env.subscribe_thread(&tid) {
@@ -328,6 +458,41 @@ impl HubClient for StandaloneHubClient {
                     Ok(HubResponse::Thread(None))
                 }
             }
+            HubRequest::SubscribeSideChat { thread_id, .. } => {
+                if self.subscribed_side_thread != thread_id
+                    && let Some(prev) = self.subscribed_side_thread.take()
+                    && self.subscribed_thread.as_deref() != Some(prev.as_str())
+                {
+                    let _ = self.env.unsubscribe_thread(&prev);
+                }
+                if let Some(tid) = thread_id {
+                    if let Err(err) = self.env.subscribe_thread(&tid) {
+                        return Ok(HubResponse::Error(err.to_string()));
+                    }
+                    self.subscribed_side_thread = Some(tid.clone());
+                    match self.env.fetch_thread(&tid) {
+                        Ok(mut snap) => {
+                            self.overlay_attention(&mut snap);
+                            Ok(HubResponse::Thread(Some(snap)))
+                        }
+                        Err(err) => Ok(HubResponse::Error(err.to_string())),
+                    }
+                } else {
+                    Ok(HubResponse::Thread(None))
+                }
+            }
+            HubRequest::NotifyPaneFocus { .. } | HubRequest::BindClientWindow { .. } => {
+                Ok(HubResponse::Ok)
+            }
+            HubRequest::ToggleSidebar { .. } => Ok(HubResponse::Error(
+                "Left Sidebar pane toggle requires tmux mode (use /threads or /tree in --no-tmux)."
+                    .into(),
+            )),
+            HubRequest::WindowSidebarState { .. } => Ok(HubResponse::WindowSidebarState {
+                has_sidebar: false,
+                window_width: 0,
+            }),
+            HubRequest::GetSidebarSnapshot => Ok(HubResponse::Sidebar(self.triage.sidebar_snapshot())),
             HubRequest::ListModels { .. } => match self.env.list_models() {
                 Ok(models) => Ok(HubResponse::Models(models)),
                 Err(err) => Ok(HubResponse::Error(err.to_string())),
@@ -351,6 +516,8 @@ impl HubClient for StandaloneHubClient {
                     env_id,
                     thread_id,
                     project_id: Some(project_id),
+                    side_chat_id: None,
+                    open_new_side_chat: false,
                 });
                 Ok(HubResponse::Ok)
             }
@@ -362,6 +529,8 @@ impl HubClient for StandaloneHubClient {
                                 env_id: next.env_id.clone(),
                                 thread_id: Some(next.thread_id.clone()),
                                 project_id: None,
+                                side_chat_id: None,
+                                open_new_side_chat: false,
                             });
                             Ok(HubResponse::NextBlockedResult {
                                 env_id: next.env_id,
@@ -378,6 +547,22 @@ impl HubClient for StandaloneHubClient {
                         env_id,
                         thread_id: Some(thread_id),
                         project_id: None,
+                        side_chat_id: None,
+                        open_new_side_chat: false,
+                    });
+                    Ok(HubResponse::Ok)
+                }
+                SidebarAction::OpenWithSideChat {
+                    env_id,
+                    parent_thread_id,
+                    side_chat_id,
+                } => {
+                    self.pending_events.push_back(HubEvent::SwitchPaneTarget {
+                        env_id,
+                        thread_id: Some(parent_thread_id),
+                        project_id: None,
+                        side_chat_id: Some(side_chat_id),
+                        open_new_side_chat: false,
                     });
                     Ok(HubResponse::Ok)
                 }
@@ -386,9 +571,34 @@ impl HubClient for StandaloneHubClient {
                         env_id,
                         thread_id: None,
                         project_id: Some(project_id),
+                        side_chat_id: None,
+                        open_new_side_chat: false,
                     });
                     Ok(HubResponse::Ok)
                 }
+                SidebarAction::OpenTree => {
+                    self.pending_events.push_back(HubEvent::OpenTreeOverlay);
+                    Ok(HubResponse::Ok)
+                }
+                SidebarAction::OpenThreads => {
+                    self.pending_events.push_back(HubEvent::OpenThreadsOverlay);
+                    Ok(HubResponse::Ok)
+                }
+                SidebarAction::ToggleSideChat => {
+                    self.pending_events.push_back(HubEvent::ToggleSideChat);
+                    Ok(HubResponse::Ok)
+                }
+                SidebarAction::NewSideChat => {
+                    self.pending_events.push_back(HubEvent::NewSideChat);
+                    Ok(HubResponse::Ok)
+                }
+                SidebarAction::FocusLastChatPane { .. } | SidebarAction::FocusSidebar { .. } => {
+                    Ok(HubResponse::Ok)
+                }
+                SidebarAction::ToggleSidebar { .. } => Ok(HubResponse::Error(
+                    "Left Sidebar pane toggle requires tmux mode (use /threads or /tree in --no-tmux)."
+                        .into(),
+                )),
                 SidebarAction::RenameThread {
                     env_id,
                     thread_id,
@@ -421,6 +631,40 @@ impl HubClient for StandaloneHubClient {
                 )),
             },
             HubRequest::ThreadCommand(cmd) => self.handle_thread_command(cmd),
+            HubRequest::ReconcileSend {
+                env_id,
+                thread_id,
+                client_message_id,
+                text,
+            } => match self.env.fetch_thread(&thread_id) {
+                Ok(snapshot)
+                    if crate::env::correlate_sent_message(&snapshot, &client_message_id) =>
+                {
+                    let queued = snapshot
+                        .queued_messages
+                        .iter()
+                        .any(|q| q.id == client_message_id);
+                    Ok(HubResponse::SendOutcome(SendDispatchResult::Reconciled {
+                        thread_id,
+                        client_message_id,
+                        queued,
+                    }))
+                }
+                Ok(_) => Ok(HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
+                    env_id,
+                    thread_id,
+                    client_message_id,
+                    text,
+                    reason: "Message ID was not confirmed in the refreshed Thread snapshot.".into(),
+                })),
+                Err(err) => Ok(HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
+                    env_id,
+                    thread_id,
+                    client_message_id,
+                    text,
+                    reason: format!("Could not refresh Thread to reconcile send: {err}"),
+                })),
+            },
             HubRequest::Shutdown => {
                 self.pending_events.push_back(HubEvent::Shutdown);
                 Ok(HubResponse::Ok)
@@ -460,6 +704,8 @@ impl HubClient for StandaloneHubClient {
                     });
                     self.overlay_attention(&mut snap);
                     self.pending_events.push_back(HubEvent::ThreadUpdated(snap));
+                    self.pending_events
+                        .push_back(HubEvent::SidebarUpdated(self.triage.sidebar_snapshot()));
                 }
                 EnvEvent::ConnectionChanged {
                     connected,
@@ -479,10 +725,14 @@ impl HubClient for StandaloneHubClient {
 }
 
 /// Runs a single alt-screen [`ThreadPane`] directly against `env` without Hub or tmux (`--no-tmux`).
+///
+/// Plain launch always opens a fresh New chat; only explicit `resume == true` restores the
+/// previous workspace view (`docs/plan/chat-navigation.md`).
 pub fn run_standalone(
     env: Box<dyn Environment>,
     config: Config,
     project_root: Option<String>,
+    resume: bool,
 ) -> Result<(), String> {
     let env_id = env.id().to_owned();
     let mut client = StandaloneHubClient::new(env);
@@ -501,18 +751,47 @@ pub fn run_standalone(
         })
         .collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let target = resolve_launch_target(&cwd, project_root.as_deref(), false, &registered);
-    let chosen_project = match target {
-        LaunchTarget::Project(pid) => projects.iter().find(|p| p.id == pid),
-        LaunchTarget::Resume => projects.first(),
+    let target = resolve_launch_target(&cwd, project_root.as_deref(), resume, &registered);
+    let saved_state = WorkspaceState::load_default();
+    let scope = WorkspaceState::standalone_scope_key();
+    let saved_view = resume
+        .then(|| saved_state.last_workspace_for_scope(scope))
+        .flatten()
+        .filter(|last| last.env_id.is_empty() || last.env_id == env_id);
+    let chosen_project = if let Some(last) = saved_view
+        && let Some(pid) = &last.project_id
+    {
+        projects
+            .iter()
+            .find(|p| p.id == *pid)
+            .or_else(|| projects.first())
+    } else {
+        match target {
+            LaunchTarget::Project(pid) => projects.iter().find(|p| p.id == pid),
+            LaunchTarget::Resume => projects.first(),
+        }
     };
 
     let project_id = chosen_project.map(|p| p.id.clone());
-    let thread_id =
-        chosen_project.and_then(|p| p.threads.first().map(|t| t.meta.thread_id.clone()));
+    // Validate saved thread_id against live threads so stale/deleted targets fall back cleanly.
+    let thread_id = if let Some(last) = saved_view {
+        last.thread_id
+            .as_deref()
+            .filter(|tid| {
+                projects.iter().any(|p| {
+                    p.threads
+                        .iter()
+                        .any(|t| t.meta.thread_id == *tid && t.meta.is_top_level())
+                })
+            })
+            .map(str::to_owned)
+    } else {
+        None
+    };
 
     let mut pane = ThreadPane::new("standalone".into(), env_id, thread_id, project_id, &config);
     pane.standalone_mode = true;
+    pane.workspace_scope = Some(scope.to_owned());
     if let Some(proj) = chosen_project {
         pane.project_root = proj.workspace_root.clone();
     } else if let Some(root) = project_root {

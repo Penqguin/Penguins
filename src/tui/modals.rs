@@ -43,6 +43,10 @@ pub enum ProjectModalChoice {
 pub enum PaletteAction {
     NewThread,
     SwitchThread,
+    OpenTree,
+    ToggleSidebar,
+    ToggleSideChat,
+    NewSideChat,
     SelectModel,
     SelectSkill,
     SwitchProject,
@@ -66,11 +70,17 @@ pub enum PaletteAction {
 pub enum ModalResult {
     Model(ModelSelection),
     Worktree(WorkspaceTarget),
+    Branch(String),
     Project(ProjectModalChoice),
     Skill(String),
     Thread {
         env_id: String,
         thread_id: String,
+    },
+    SideChat {
+        env_id: String,
+        parent_thread_id: String,
+        side_chat_id: String,
     },
     Rename {
         env_id: String,
@@ -103,6 +113,8 @@ pub struct ThreadPickerItem {
     pub status: String,
     pub attention: AttentionState,
     pub branch: Option<String>,
+    pub parent_thread_id: Option<String>,
+    pub is_side_chat: bool,
 }
 
 pub enum Modal {

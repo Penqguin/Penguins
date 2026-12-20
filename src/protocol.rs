@@ -201,11 +201,36 @@ pub struct CreateThreadSpec {
     pub env_id: String,
     pub project_id: String,
     pub project_root: String,
+    #[serde(default)]
+    pub branch: Option<String>,
     pub workspace: WorkspaceTarget,
     pub model: Option<ModelSelection>,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
     pub prompt: String,
+    #[serde(default)]
+    pub command_id: Option<String>,
+    #[serde(default)]
+    pub client_message_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSideChatSpec {
+    pub env_id: String,
+    pub parent_thread_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub target_thread_id: Option<String>,
+    pub model: Option<ModelSelection>,
+    pub runtime_mode: RuntimeMode,
+    pub interaction_mode: InteractionMode,
+    pub prompt: String,
+    #[serde(default)]
+    pub command_id: Option<String>,
+    #[serde(default)]
+    pub client_message_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +297,18 @@ pub struct ActivityEntry {
     pub kind: ActivityEntryKind,
 }
 
+/// Lineage metadata decoded from T3 Code's `lineage` and `creationSource` fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThreadLineage {
+    pub parent_thread_id: Option<String>,
+    pub root_thread_id: Option<String>,
+    pub relationship_to_parent: Option<String>,
+    pub side_chat: bool,
+    pub workflow_step: bool,
+    pub creation_source: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadMeta {
     pub env_id: String,
@@ -281,12 +318,75 @@ pub struct ThreadMeta {
     pub status: String,
     pub active_run_id: Option<String>,
     pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub lineage: ThreadLineage,
     pub worktree_path: Option<String>,
     pub branch: Option<String>,
     pub model: Option<ModelSelection>,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
+    #[serde(default)]
+    pub settled: bool,
     pub updated_at: Option<String>,
+}
+
+impl ThreadMeta {
+    /// Returns `true` for a native T3 Side chat (`lineage.sideChat == true` with a parent).
+    pub fn is_side_chat(&self) -> bool {
+        self.lineage.side_chat
+            && (self.lineage.parent_thread_id.is_some() || self.parent_thread_id.is_some())
+    }
+
+    /// Returns `true` for a subagent thread (distinct from user-initiated Side chats).
+    pub fn is_subagent(&self) -> bool {
+        !self.is_side_chat()
+            && self
+                .lineage
+                .relationship_to_parent
+                .as_deref()
+                .is_some_and(|rel| rel == "subagent")
+    }
+
+    /// Returns `true` for a provider-spawned subagent (`creationSource == "provider"`).
+    pub fn is_provider_subagent(&self) -> bool {
+        self.is_subagent()
+            && self
+                .lineage
+                .creation_source
+                .as_deref()
+                .is_some_and(|src| src == "provider")
+    }
+
+    /// Effective parent thread ID from `lineage.parentThreadId` or legacy `parent_thread_id`.
+    pub fn effective_parent_id(&self) -> Option<&str> {
+        self.lineage
+            .parent_thread_id
+            .as_deref()
+            .or(self.parent_thread_id.as_deref())
+    }
+
+    /// Returns `true` when this thread is a top-level conversation (not a Side chat, subagent, or workflow step).
+    pub fn is_top_level(&self) -> bool {
+        self.effective_parent_id().is_none()
+            && !self.is_side_chat()
+            && !self.is_subagent()
+            && !self.lineage.workflow_step
+    }
+
+    /// Human-readable lineage label distinguishing Side chats from subagents.
+    pub fn kind_label(&self) -> &'static str {
+        if self.is_side_chat() {
+            "Side chat"
+        } else if self.is_provider_subagent() {
+            "Provider subagent"
+        } else if self.is_subagent() {
+            "Subagent"
+        } else if self.lineage.workflow_step {
+            "Workflow"
+        } else {
+            "Thread"
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +483,35 @@ impl From<RequestResponse> for Response {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SendDispatchResult {
+    Accepted {
+        thread_id: String,
+        run_id: Option<String>,
+        client_message_id: String,
+        queued: bool,
+    },
+    Reconciled {
+        thread_id: String,
+        client_message_id: String,
+        queued: bool,
+    },
+    PreWriteFailed {
+        reason: String,
+    },
+    Rejected {
+        reason: String,
+    },
+    Unconfirmed {
+        env_id: String,
+        thread_id: String,
+        client_message_id: String,
+        text: String,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum RequestDispatchResult {
     Accepted,
     AlreadyResolved,
@@ -398,10 +527,29 @@ pub enum SidebarAction {
         env_id: String,
         thread_id: String,
     },
+    OpenWithSideChat {
+        env_id: String,
+        parent_thread_id: String,
+        side_chat_id: String,
+    },
     Peek {
         env_id: String,
         thread_id: String,
     },
+    ToggleSidebar {
+        window_id: Option<String>,
+        mode: SidebarToggleMode,
+    },
+    FocusLastChatPane {
+        window_id: Option<String>,
+    },
+    FocusSidebar {
+        window_id: Option<String>,
+    },
+    OpenTree,
+    OpenThreads,
+    ToggleSideChat,
+    NewSideChat,
     Split {
         env_id: String,
         thread_id: String,
@@ -439,14 +587,25 @@ pub enum SidebarAction {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarToggleMode {
+    Toggle,
+    Show,
+    Hide,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum ThreadCommand {
     CreateThread(CreateThreadSpec),
+    CreateSideChat(CreateSideChatSpec),
     SendMessage {
         env_id: String,
         thread_id: String,
         text: String,
+        #[serde(default)]
+        client_message_id: Option<String>,
     },
     InterruptTurn {
         env_id: String,
@@ -539,6 +698,27 @@ pub enum HubRequest {
         thread_id: Option<String>,
         project_id: Option<String>,
     },
+    SubscribeSideChat {
+        pane_id: String,
+        env_id: String,
+        thread_id: Option<String>,
+    },
+    NotifyPaneFocus {
+        pane_id: String,
+        window_id: Option<String>,
+    },
+    BindClientWindow {
+        window_id: Option<String>,
+        tmux_pane_id: Option<String>,
+    },
+    ToggleSidebar {
+        window_id: Option<String>,
+        mode: SidebarToggleMode,
+    },
+    WindowSidebarState {
+        window_id: Option<String>,
+    },
+    GetSidebarSnapshot,
     SidebarAction(SidebarAction),
     ThreadCommand(ThreadCommand),
     ListModels {
@@ -554,6 +734,14 @@ pub enum HubRequest {
     CheckShellJobs {
         env_id: String,
         thread_id: String,
+    },
+    /// Refreshes the authoritative Thread snapshot to reconcile an Unconfirmed send strictly by
+    /// `client_message_id` (ADR-0010). Never infers receipt from matching text alone.
+    ReconcileSend {
+        env_id: String,
+        thread_id: String,
+        client_message_id: String,
+        text: String,
     },
     /// Focuses or opens a registered project in the reusable browse window (dir-aware launch).
     FocusProject {
@@ -575,6 +763,24 @@ pub enum HubResponse {
         env_id: String,
         thread_id: String,
     },
+    SideChatDeliveryFailed {
+        env_id: String,
+        target_thread_id: String,
+        reason: String,
+    },
+    SideChatTargetMissing {
+        env_id: String,
+        target_thread_id: String,
+        reason: String,
+    },
+    /// First-send (`CreateThread` / `CreateSideChat`) failed with an uncertain transport or
+    /// RPC outcome; callers must block blind retries and require explicit duplicate-risk review.
+    CreateUnconfirmed {
+        env_id: String,
+        #[serde(default)]
+        target_thread_id: Option<String>,
+        reason: String,
+    },
     Models(Vec<ModelCatalogEntry>),
     Branches(Vec<BranchInfo>),
     Projects(Vec<SidebarProjectNode>),
@@ -585,7 +791,12 @@ pub enum HubResponse {
     },
     NoBlockedThreads,
     ShellJobs(Vec<String>),
+    WindowSidebarState {
+        has_sidebar: bool,
+        window_width: u16,
+    },
     RequestOutcome(RequestDispatchResult),
+    SendOutcome(SendDispatchResult),
     Error(String),
 }
 
@@ -599,7 +810,15 @@ pub enum HubEvent {
         env_id: String,
         thread_id: Option<String>,
         project_id: Option<String>,
+        #[serde(default)]
+        side_chat_id: Option<String>,
+        #[serde(default)]
+        open_new_side_chat: bool,
     },
+    OpenTreeOverlay,
+    OpenThreadsOverlay,
+    ToggleSideChat,
+    NewSideChat,
     Notice(String),
     Error(String),
     Shutdown,

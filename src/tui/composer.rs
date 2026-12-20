@@ -11,6 +11,7 @@
 //! - Renders queued follow-up chips above the input with edit, cancel, and resume actions.
 
 use crate::commands::Command;
+use crate::keybindings::ShortcutsConfig;
 use crate::protocol::{InteractionMode, ModelSelection, RuntimeMode, WorkspaceTarget};
 use ratatui::layout::Rect;
 use ratatui_textarea::TextArea;
@@ -27,6 +28,9 @@ pub struct Composer(TextArea<'static>);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NewThreadOptions {
     pub workspace: WorkspaceTarget,
+    pub branch: Option<String>,
+    pub project_label: Option<String>,
+    pub is_side_chat: bool,
     pub model: Option<ModelSelection>,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
@@ -53,7 +57,10 @@ pub enum ComposerAction {
     },
     UnknownCommand(String),
     OpenWorktreePicker,
+    OpenBranchPicker,
+    OpenProjectPicker,
     OpenModelPicker,
+    CycleReasoning,
     CycleRuntimeMode,
     ToggleInteractionMode,
     SaveQueuedEdit {
@@ -80,6 +87,9 @@ struct PillHitboxes {
     model: Rect,
     runtime: Rect,
     interaction: Rect,
+    project: Rect,
+    reasoning: Rect,
+    branch: Rect,
 }
 
 #[derive(Clone, Debug)]
@@ -97,6 +107,7 @@ pub struct ComposerState {
     pub new_options: NewThreadOptions,
     pub focus: ComposerFocus,
     pub editing_queued_id: Option<String>,
+    pub shortcuts: ShortcutsConfig,
     saved_draft_during_queue_edit: Option<String>,
     popup_selection: usize,
     popup_dismissed: bool,
@@ -105,6 +116,7 @@ pub struct ComposerState {
     queue_hitboxes: Vec<QueueChipHitbox>,
     editor_area: Rect,
     last_submitted_raw: Option<String>,
+    persisted_draft_baseline: String,
 }
 
 impl Default for ComposerState {
@@ -122,6 +134,7 @@ impl ComposerState {
             new_options: NewThreadOptions::default(),
             focus: ComposerFocus::Input,
             editing_queued_id: None,
+            shortcuts: ShortcutsConfig::default(),
             saved_draft_during_queue_edit: None,
             popup_selection: 0,
             popup_dismissed: false,
@@ -130,6 +143,7 @@ impl ComposerState {
             queue_hitboxes: Vec::new(),
             editor_area: Rect::default(),
             last_submitted_raw: None,
+            persisted_draft_baseline: String::new(),
         }
     }
 }

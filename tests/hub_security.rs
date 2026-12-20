@@ -57,7 +57,7 @@ fn failed_browse_subscription_keeps_switch_routing_and_open_clients_close_on_shu
         assert!(matches!(reply, HubResponse::Ok));
         assert!(matches!(
             browse.poll_event(Duration::from_secs(2))?,
-            Some(HubEvent::SwitchPaneTarget { env_id, thread_id: None, project_id: Some(project) })
+            Some(HubEvent::SwitchPaneTarget { env_id, thread_id: None, project_id: Some(project), .. })
                 if env_id == "local" && project == "p1"
         ));
 
@@ -166,6 +166,8 @@ fn a_rejected_browse_replay_can_still_receive_the_next_sidebar_switch() {
                     env_id: "local".into(),
                     thread_id: Some("another-thread".into()),
                     project_id: None,
+                    side_chat_id: None,
+                    open_new_side_chat: false,
                 };
                 serde_json::to_writer(&mut stream, &HubWireMessage::Event { event }).unwrap();
                 stream.write_all(b"\n").unwrap();

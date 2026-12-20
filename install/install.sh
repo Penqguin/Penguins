@@ -50,7 +50,11 @@ install_penguins() (
     [ ! -d "$binary" ] && [ ! -L "$binary" ] || fail "Cannot replace $binary."
     staged=$(mktemp "$dest/.penguins.XXXXXXXX")
     install -m 755 penguins "$staged"
+    staged_version=$("$staged" --version 2>/dev/null) || fail "Staged binary failed its version check."
+    [ "$staged_version" = "penguins ${tag#v}" ] ||
+        fail "Staged binary reported unexpected version '$staged_version' (expected 'penguins ${tag#v}')."
     mv -f "$staged" "$binary"
+    staged=
     printf '%s Penguins %s at %s\n' "$action" "$tag" "$binary"
 )
 install_penguins "$@"

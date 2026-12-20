@@ -3,7 +3,7 @@ use crate::files::{relative_path, shorten_path};
 use crate::markdown;
 use crate::models::format_model_selection;
 use crate::protocol::{ActivityEntry, ActivityEntryKind, AttentionState, TranscriptMessage};
-use crate::theme::{Theme, display_width, spinner_frame, truncate_to_width, wrap_styled_line};
+use crate::theme::{Theme, display_width, truncate_to_width, wrap_styled_line};
 use crate::{one_line, terminal_text};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -16,7 +16,33 @@ impl ThreadPane {
         if area.height == 0 || area.width == 0 {
             return;
         }
+        let prev_width = self.last_area.width;
+        let was_overlay = prev_width > 0
+            && self
+                .side_chat
+                .is_overlay(prev_width, self.narrow_side_chat_cols);
         self.last_area = area;
+        let is_overlay = self
+            .side_chat
+            .is_overlay(area.width, self.narrow_side_chat_cols);
+        if !is_overlay {
+            self.side_chat.overlay_dismissed = false;
+        } else if self.side_chat.open
+            && !self.side_chat.focused
+            && (!was_overlay || prev_width == 0)
+        {
+            self.side_chat.overlay_dismissed = true;
+        }
+        let (main_area, side_area) = if self.side_chat.open && !is_overlay {
+            let max_side = area.width.saturating_sub(36).max(30);
+            let side_w = self.side_chat.preferred_width.clamp(30, max_side);
+            let [left, right] =
+                Layout::horizontal([Constraint::Min(30), Constraint::Length(side_w)]).areas(area);
+            (left, Some(right))
+        } else {
+            (area, None)
+        };
+
         let queued = self
             .snapshot
             .as_ref()
@@ -26,21 +52,20 @@ impl ThreadPane {
 
         let header_h = 2u16;
         let toast_h = u16::from(self.toast().is_some());
-        let request_h = self
-            .request_card
-            .as_ref()
-            .map_or(0, |c| c.desired_height(area.width, area.height / 2));
+        let request_h = self.request_card.as_ref().map_or(0, |c| {
+            c.desired_height(main_area.width, main_area.height / 2)
+        });
         let composer_h = self
             .composer
             .desired_height(
-                area.width,
+                main_area.width,
                 project_open,
                 &self.project_root.clone(),
                 queued,
                 &mut self.file_index,
                 &mut self.skill_index,
             )
-            .min(area.height.saturating_sub(header_h + 2).max(4));
+            .min(main_area.height.saturating_sub(header_h + 2).max(4));
 
         let [
             header_area,
@@ -55,7 +80,7 @@ impl ThreadPane {
             Constraint::Length(request_h),
             Constraint::Length(composer_h),
         ])
-        .areas(area);
+        .areas(main_area);
 
         self.transcript_area = transcript_area;
         self.composer_area = composer_area;
@@ -88,11 +113,18 @@ impl ThreadPane {
             .as_ref()
             .map(|s| s.queued_messages.as_slice())
             .unwrap_or(&[]);
+        let parent_focused = self.focus == PaneFocus::Composer
+            && self.modal.is_none()
+            && self.tree_modal.is_none()
+            && self.left_sidebar_overlay.is_none()
+            && !(self.side_chat.open
+                && !self.side_chat.overlay_dismissed
+                && self.side_chat.focused);
         self.composer.render(
             composer_area,
             frame,
             self.theme,
-            self.focus == PaneFocus::Composer && self.modal.is_none(),
+            parent_focused,
             project_open,
             queued,
             &self.models,
@@ -100,8 +132,60 @@ impl ThreadPane {
             &mut self.skill_index,
         );
 
+        let parent_title = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.meta.title.as_str())
+            .unwrap_or("Parent thread")
+            .to_owned();
+        if let Some(right) = side_area {
+            self.side_chat.render(
+                right,
+                frame,
+                self.theme,
+                false,
+                &parent_title,
+                &self.project_root,
+                &self.models,
+                &mut self.file_index,
+                &mut self.skill_index,
+            );
+        } else if self.side_chat.open && is_overlay && !self.side_chat.overlay_dismissed {
+            let ow = area.width.saturating_sub(4).max(20);
+            let oh = area.height.saturating_sub(2).max(8);
+            let overlay_rect = Rect::new(
+                area.x + area.width.saturating_sub(ow) / 2,
+                area.y + area.height.saturating_sub(oh) / 2,
+                ow,
+                oh,
+            );
+            self.side_chat.render(
+                overlay_rect,
+                frame,
+                self.theme,
+                true,
+                &parent_title,
+                &self.project_root,
+                &self.models,
+                &mut self.file_index,
+                &mut self.skill_index,
+            );
+        }
+
+        if area.width >= self.narrow_sidebar_cols {
+            self.left_sidebar_overlay = None;
+        } else if let Some(overlay) = &mut self.left_sidebar_overlay {
+            let ow = self.sidebar_width.min(area.width.saturating_sub(4).max(16));
+            let rect = Rect::new(area.x, area.y, ow, area.height);
+            frame.render_widget(Clear, rect);
+            overlay.render(frame, rect);
+        }
+
         if let Some(modal) = &self.modal {
             modal.render(area, frame, self.theme);
+        }
+        if let Some(tree) = &mut self.tree_modal {
+            tree.render(area, frame, self.theme);
         }
     }
 
@@ -114,17 +198,28 @@ impl ThreadPane {
 
         let (title, status_badge, branch, model_label, mode_label, usage_label) =
             if let Some(snap) = &self.snapshot {
-                let badge = match snap.attention.state {
-                    AttentionState::Blocked => {
-                        Span::styled(" [BLOCKED] ", self.theme.warning_bold())
+                let badge = if !snap.pending_requests.is_empty()
+                    || matches!(snap.attention.state, AttentionState::Blocked)
+                {
+                    Span::styled(" [BLOCKED] ", self.theme.warning_bold())
+                } else {
+                    match snap.attention.state {
+                        AttentionState::Blocked => {
+                            Span::styled(" [BLOCKED] ", self.theme.warning_bold())
+                        }
+                        AttentionState::Failed => Span::styled(" [FAILED] ", self.theme.error()),
+                        AttentionState::Working => Span::styled(
+                            format!(
+                                " [{} working] ",
+                                crate::tui::mascot::working_frame(elapsed_ms, w)
+                            ),
+                            self.theme.accent(),
+                        ),
+                        AttentionState::DoneUnread => {
+                            Span::styled(" [done] ", self.theme.success())
+                        }
+                        AttentionState::Idle => Span::styled(" [idle] ", self.theme.dim()),
                     }
-                    AttentionState::Failed => Span::styled(" [FAILED] ", self.theme.error()),
-                    AttentionState::Working => Span::styled(
-                        format!(" [{} working] ", spinner_frame(elapsed_ms)),
-                        self.theme.accent(),
-                    ),
-                    AttentionState::DoneUnread => Span::styled(" [done] ", self.theme.success()),
-                    AttentionState::Idle => Span::styled(" [idle] ", self.theme.dim()),
                 };
                 let model = snap
                     .meta
@@ -191,6 +286,20 @@ impl ThreadPane {
                 self.theme.accent(),
             ));
         }
+        // Surface Side chat count & unread/attention indicators even when collapsed.
+        if let Some(side_label) = self.side_chat.badge().compact_label() {
+            let badge = self.side_chat.badge();
+            let style = if badge.blocked {
+                self.theme.warning_bold()
+            } else if badge.failed {
+                self.theme.error()
+            } else if badge.unread {
+                self.theme.success()
+            } else {
+                self.theme.accent()
+            };
+            row1.push(Span::styled(format!("[{side_label}] "), style));
+        }
         let dir = one_line(&shorten_path(&self.project_root));
         let row2_text = if model_label.is_empty() {
             dir
@@ -213,7 +322,7 @@ impl ThreadPane {
             return;
         }
 
-        let items = self.build_rendered_items();
+        let items = self.build_rendered_items(area);
         self.rendered_items_cache = items;
 
         let width = area.width.max(8) as usize;
@@ -289,28 +398,75 @@ impl ThreadPane {
         }
     }
 
-    fn build_rendered_items(&self) -> Vec<RenderedItem> {
+    fn build_rendered_items(&self, area: Rect) -> Vec<RenderedItem> {
         let Some(snap) = &self.snapshot else {
             if self.thread_id.is_some() {
                 return Vec::new();
             }
             let dir = one_line(&shorten_path(&self.project_root));
+            let project_name = self
+                .composer
+                .new_options
+                .project_label
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(one_line)
+                .unwrap_or_else(|| dir.clone());
+            let model_summary = self
+                .composer
+                .new_options
+                .model
+                .as_ref()
+                .map(|m| one_line(&format_model_selection(m, &self.models)))
+                .unwrap_or_else(|| "default".into());
+            let nav_line = format!(
+                "  {} sidebar · {} side chat · {} new side · {} threads · {} tree",
+                self.shortcuts.labels.sidebar,
+                self.shortcuts.labels.side_chat,
+                self.shortcuts.labels.new_side_chat,
+                self.shortcuts.labels.threads,
+                self.shortcuts.labels.tree
+            );
+            let welcome = [
+                Line::from(vec![
+                    Span::styled("  🐧 Welcome to Penguins", self.theme.accent_bold()),
+                    Span::styled(" — New chat", self.theme.dim()),
+                ]),
+                Line::from(vec![
+                    Span::styled("  Project: ", self.theme.dim()),
+                    Span::styled(project_name, self.theme.bold()),
+                    Span::styled(format!(" ({dir})"), self.theme.dim()),
+                ]),
+                Line::styled(
+                    format!("  Model: {model_summary} · No Thread created until first send."),
+                    self.theme.dim(),
+                ),
+                Line::styled(
+                    "  Shift+Tab configures Project, model, reasoning, branch, and worktree.",
+                    self.theme.dim(),
+                ),
+                Line::styled(nav_line, self.theme.dim()),
+            ];
+            let text_width = usize::from(area.width.max(8)) - 2;
+            let text_rows: usize = welcome
+                .iter()
+                .map(|line| {
+                    wrap_styled_line(line, text_width, &continuation_for_line(line, self.theme))
+                        .len()
+                })
+                .sum();
+            let mut lines = crate::tui::mascot::snowboarder(
+                self.theme,
+                area.width,
+                usize::from(area.height).saturating_sub(text_rows),
+            );
+            lines.extend(welcome);
             return vec![RenderedItem {
                 activity_id: None,
                 copy_text: String::new(),
                 code_blocks: Vec::new(),
                 is_assistant: false,
-                lines: vec![
-                    Line::raw(""),
-                    Line::from(vec![
-                        Span::styled("  Ready in ", self.theme.dim()),
-                        Span::styled(dir, self.theme.accent()),
-                    ]),
-                    Line::styled(
-                        "  Configure pills below with Shift+Tab or write a prompt to start a thread.",
-                        self.theme.dim(),
-                    ),
-                ],
+                lines,
             }];
         };
 

@@ -39,8 +39,31 @@ impl TmuxRunner for RecordingTmux {
                 stderr: String::new(),
                 success: true,
             }),
+            Some("new-window" | "split-window") if args.contains(&"-P") => {
+                let stdout = if args.iter().any(|a| a.contains("#{window_id}")) {
+                    "@10\t%2\n".into()
+                } else {
+                    "%2\n".into()
+                };
+                Ok(TmuxOutput {
+                    stdout,
+                    stderr: String::new(),
+                    success: true,
+                })
+            }
             Some("list-windows") => {
-                let stdout = self.promoted_threads.lock().unwrap().join("\n");
+                let stdout = if args.iter().any(|a| a.contains("#{window_id}")) {
+                    self.promoted_threads
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, tid)| format!("@{}\t{tid}", i + 10))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    self.promoted_threads.lock().unwrap().join("\n")
+                };
                 Ok(TmuxOutput {
                     stdout,
                     stderr: String::new(),
@@ -56,6 +79,18 @@ impl TmuxRunner for RecordingTmux {
                 }
                 Ok(TmuxOutput {
                     stdout: String::new(),
+                    stderr: String::new(),
+                    success: true,
+                })
+            }
+            Some("display-message") if args.contains(&"#{window_id}") => Ok(TmuxOutput {
+                stdout: "@1\n".into(),
+                stderr: String::new(),
+                success: true,
+            }),
+            Some("list-panes") if args.iter().any(|a| a.contains("@penguins_pane_role")) => {
+                Ok(TmuxOutput {
+                    stdout: "%0\tsidebar\tsidebar\t30\t0\n%1\tthread\tbrowse\t90\t1\n".into(),
                     stderr: String::new(),
                     success: true,
                 })
@@ -208,11 +243,13 @@ impl Environment for TestEnv {
                     status: "idle".into(),
                     active_run_id: None,
                     parent_thread_id: None,
+                    lineage: Default::default(),
                     worktree_path: None,
                     branch: Some("main".into()),
                     model: spec.model.clone(),
                     runtime_mode: spec.runtime_mode,
                     interaction_mode: spec.interaction_mode,
+                    settled: false,
                     updated_at: None,
                 },
                 project_root: spec.project_root.clone(),
@@ -366,11 +403,13 @@ fn thread_snap(
             status: "idle".into(),
             active_run_id: None,
             parent_thread_id: parent.map(str::to_owned),
+            lineage: Default::default(),
             worktree_path: worktree.map(str::to_owned),
             branch: Some("main".into()),
             model: None,
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
+            settled: false,
             updated_at: None,
         },
         project_root: "/tmp/penguins-e2e-repo".into(),
@@ -480,7 +519,8 @@ fn end_to_end_hub_sidebar_tmux_triage_and_adr0003_flows() {
                 }),
             ],
         )
-        .with_tmux("penguins", Box::new(tmux.clone())),
+        .with_tmux("penguins", Box::new(tmux.clone()))
+        .with_state_path(None),
     );
     let server_runner = Arc::clone(&server);
     let handle = thread::spawn(move || server_runner.run());
@@ -545,7 +585,11 @@ fn end_to_end_hub_sidebar_tmux_triage_and_adr0003_flows() {
             .unwrap(),
         HubResponse::Ok
     ));
-    assert_eq!(tmux.recorded().len(), calls_before);
+    assert!(
+        !tmux.recorded()[calls_before..]
+            .iter()
+            .any(|cmd| cmd.first().map(String::as_str) == Some("select-pane"))
+    );
 
     assert!(matches!(
         sidebar_client

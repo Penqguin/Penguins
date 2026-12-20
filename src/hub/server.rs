@@ -22,10 +22,12 @@
 mod dispatch;
 mod ipc;
 mod lifecycle;
+mod navigation;
+mod reliability;
 
 use super::socket_path;
-use crate::env::Environment;
-use crate::protocol::HubWireMessage;
+use crate::env::{Environment, EnvironmentError};
+use crate::protocol::{EnvironmentKind, HubWireMessage};
 use crate::tmux::TmuxRunner;
 use crate::triage::TriageEngine;
 use std::collections::HashMap;
@@ -44,7 +46,15 @@ pub(super) enum SubscriberRole {
         is_browse: bool,
         env_id: String,
         thread_id: Option<String>,
+        side_env_id: Option<String>,
+        side_thread_id: Option<String>,
     },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ClientWindowBinding {
+    pub(super) window_id: Option<String>,
+    pub(super) tmux_pane_id: Option<String>,
 }
 
 pub(super) struct Subscriber {
@@ -56,6 +66,7 @@ pub(super) struct Subscriber {
 pub(super) enum OutboundTarget {
     AllSidebars,
     BrowsePanes,
+    SinglePane { pane_id: String },
     ThreadPanes { env_id: String, thread_id: String },
     AllSubscribers,
 }
@@ -66,10 +77,16 @@ pub(super) struct Core {
     pub(super) subscribers: Vec<Subscriber>,
     pub(super) stopping: Arc<AtomicBool>,
     pub(super) tmux: Option<Box<dyn TmuxRunner>>,
+    pub(super) tmux_socket: Option<String>,
     pub(super) session: String,
     pub(super) sidebar_width: u16,
+    pub(super) sidebar_command_override: Option<String>,
     pub(super) socket_path: PathBuf,
+    pub(super) state_path: Option<PathBuf>,
     pub(super) pane_counter: u64,
+    pub(super) last_focused_pane_id: Option<String>,
+    pub(super) last_focused_pane_by_window: HashMap<String, String>,
+    pub(super) client_windows: HashMap<u64, ClientWindowBinding>,
     pub(super) inspected_shell_jobs: HashMap<(u64, String, String), Vec<String>>,
 }
 
@@ -88,8 +105,15 @@ impl HubServer {
         let mut triage = TriageEngine::default();
         let mut map = HashMap::new();
         for mut env in environments {
+            let fetched = env.fetch_shell();
+            if env.summary().kind == EnvironmentKind::Remote
+                && matches!(fetched, Err(EnvironmentError::Auth(_)))
+            {
+                // ADR-0013: never register or publish an unauthenticated remote Environment.
+                continue;
+            }
             triage.set_environment(env.summary());
-            if let Ok(snapshot) = env.fetch_shell() {
+            if let Ok(snapshot) = fetched {
                 triage.update_shell(env.id(), snapshot);
             }
             map.insert(env.id().to_owned(), env);
@@ -102,10 +126,16 @@ impl HubServer {
                 subscribers: Vec::new(),
                 stopping: stopping.clone(),
                 tmux: None,
+                tmux_socket: None,
                 session: "penguins".into(),
                 sidebar_width: 30,
+                sidebar_command_override: None,
                 socket_path: socket_path.clone(),
+                state_path: crate::state::WorkspaceState::default_path(),
                 pane_counter: 0,
+                last_focused_pane_id: None,
+                last_focused_pane_by_window: HashMap::new(),
+                client_windows: HashMap::new(),
                 inspected_shell_jobs: HashMap::new(),
             })),
             socket_path,
@@ -125,6 +155,7 @@ impl HubServer {
         let server = Self::new(path, environments);
         if let Ok(mut core) = server.core.lock() {
             core.tmux = Some(runner);
+            core.tmux_socket = tmux_socket.map(str::to_owned);
             core.session = session.into();
         }
         Ok(server)
@@ -139,10 +170,34 @@ impl HubServer {
         self
     }
 
+    /// Sets the tmux server socket name used to scope persisted window state keys.
+    pub fn with_tmux_socket(self, tmux_socket: Option<String>) -> Self {
+        if let Ok(mut core) = self.core.lock() {
+            core.tmux_socket = tmux_socket;
+        }
+        self
+    }
+
+    /// Overrides the persisted state file path (or disables persistence with `None`).
+    pub fn with_state_path(self, state_path: Option<PathBuf>) -> Self {
+        if let Ok(mut core) = self.core.lock() {
+            core.state_path = state_path;
+        }
+        self
+    }
+
     /// Sets the Sidebar column width applied when promoting dedicated Thread windows.
     pub fn with_sidebar_width(self, width: u16) -> Self {
         if let Ok(mut core) = self.core.lock() {
-            core.sidebar_width = width.max(20);
+            core.sidebar_width = width.max(12);
+        }
+        self
+    }
+
+    /// Overrides the shell command spawned for recovered/promoted Sidebar panes (for tests).
+    pub fn with_sidebar_command(self, cmd: impl Into<String>) -> Self {
+        if let Ok(mut core) = self.core.lock() {
+            core.sidebar_command_override = Some(cmd.into());
         }
         self
     }

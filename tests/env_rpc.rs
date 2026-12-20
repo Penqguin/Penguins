@@ -69,7 +69,7 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
                         "kind": "snapshot",
                         "snapshot": {
                             "projects": [{"id":"p1","title":"Demo","workspaceRoot":"/tmp/demo"}],
-                            "threads": [],
+                            "threads": [{"id":"existing","projectId":"p1","settledOverride":"settled"}],
                             "workflows": []
                         }
                     }]
@@ -88,6 +88,10 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
                     "_tag": "Chunk",
                     "requestId": shell_id,
                     "values": [{
+                        "kind": "snapshot",
+                        "resolvedRepositoryIdentityRoots": ["/tmp/demo"],
+                        "snapshot": {"projects":[],"threads":[]}
+                    }, {
                         "kind": "thread.updated",
                         "sequence": 2,
                         "location": "active",
@@ -111,6 +115,11 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
         //    `thread.metadata.update`, `thread.delete`, and Effect Interrupt -> Unconfirmed.
         let launch = read_text_json(&mut socket);
         assert_eq!(launch["tag"], "orchestration.launchThread");
+        assert_eq!(launch["payload"]["commandId"], "cmd-launch-1");
+        assert_eq!(
+            launch["payload"]["initialMessage"]["messageId"],
+            "msg-launch-1"
+        );
         assert_eq!(launch["payload"]["workspaceStrategy"]["type"], "worktree");
         assert_eq!(launch["payload"]["workspaceStrategy"]["baseRef"], "main");
         assert!(launch["payload"]["initialMessage"]["attachments"].is_array());
@@ -129,6 +138,8 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
         let send = read_text_json(&mut socket);
         assert_eq!(send["tag"], "orchestration.dispatchCommand");
         assert_eq!(send["payload"]["type"], "message.dispatch");
+        assert_eq!(send["payload"]["createdBy"], "user");
+        assert_eq!(send["payload"]["creationSource"], "web");
         assert_eq!(send["payload"]["deliveryIntent"], "auto");
         assert!(send["payload"]["attachments"].is_array());
         socket
@@ -184,20 +195,27 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
     let snapshot = env.fetch_shell().unwrap();
     assert_eq!(snapshot.projects[0].id, "p1");
 
-    // The zero-duration poll may receive the live delta if it is already buffered.
-    let mut saw_live_thread = env.poll_events(Duration::ZERO).unwrap().iter().any(|ev| {
-        matches!(ev, EnvEvent::ShellUpdated(shell) if shell.threads.iter().any(|t| t.meta.thread_id == "t1"))
-    });
-    for _ in 0..20 {
+    // Repository identity patches must not publish a spurious empty sidebar.
+    let mut saw_live_thread = false;
+    for attempt in 0..20 {
+        let timeout = if attempt == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(50)
+        };
+        for event in env.poll_events(timeout).unwrap() {
+            if let EnvEvent::ShellUpdated(shell) = event {
+                assert!(
+                    shell
+                        .threads
+                        .iter()
+                        .any(|t| t.meta.thread_id == "existing" && t.meta.settled)
+                );
+                saw_live_thread |= shell.threads.iter().any(|t| t.meta.thread_id == "t1");
+            }
+        }
         if saw_live_thread {
             break;
-        }
-        for ev in env.poll_events(Duration::from_millis(50)).unwrap() {
-            if let EnvEvent::ShellUpdated(shell) = ev
-                && shell.threads.iter().any(|t| t.meta.thread_id == "t1")
-            {
-                saw_live_thread = true;
-            }
         }
     }
     assert!(saw_live_thread);
@@ -207,6 +225,7 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
             env_id: "local".into(),
             project_id: "p1".into(),
             project_root: "/tmp/demo".into(),
+            branch: None,
             workspace: WorkspaceTarget::NewWorktree {
                 base_ref: "main".into(),
                 branch_name: Some("feat/x".into()),
@@ -219,6 +238,8 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             prompt: "Build it".into(),
+            command_id: Some("cmd-launch-1".into()),
+            client_message_id: Some("msg-launch-1".into()),
         })
         .unwrap();
     assert_eq!(tid, "t-new");
@@ -429,11 +450,14 @@ fn v0114_shell_pending_request_thread_queue_project_root_default_model_and_queue
             env_id: "local".into(),
             project_id: "p1".into(),
             project_root: "/repo/root".into(),
+            branch: None,
             workspace: WorkspaceTarget::CurrentCheckout,
             model: None,
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             prompt: "Default composer launch".into(),
+            command_id: None,
+            client_message_id: None,
         })
         .unwrap();
     assert_eq!(created, "t-default-model");

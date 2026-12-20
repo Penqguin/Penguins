@@ -30,6 +30,8 @@ pub struct UnixSocketHubClient {
     queued_events: VecDeque<HubEvent>,
     disconnected: bool,
     last_subscription: Option<HubRequest>,
+    last_side_subscription: Option<HubRequest>,
+    last_window_binding: Option<HubRequest>,
 }
 
 impl UnixSocketHubClient {
@@ -48,6 +50,8 @@ impl UnixSocketHubClient {
             queued_events: VecDeque::new(),
             disconnected: false,
             last_subscription: None,
+            last_side_subscription: None,
+            last_window_binding: None,
         })
     }
 
@@ -67,6 +71,15 @@ impl UnixSocketHubClient {
         self.partial_line = Vec::new();
         self.ready_lines.clear();
         self.disconnected = false;
+        if let Some(binding) = self.last_window_binding.clone() {
+            match self.send_and_await(binding) {
+                Ok(HubResponse::Error(err)) | Err(err) => {
+                    self.reset_broken_stream();
+                    return Err(format!("Restore Penguins Hub window binding: {err}"));
+                }
+                Ok(_) => {}
+            }
+        }
         if let Some(sub) = self.last_subscription.clone() {
             let sidebar = matches!(sub, HubRequest::SubscribeSidebar);
             let browse = matches!(&sub, HubRequest::SubscribeThread { pane_id, .. } if is_browse_pane(pane_id));
@@ -86,6 +99,27 @@ impl UnixSocketHubClient {
                 Err(err) => {
                     self.reset_broken_stream();
                     return Err(format!("Restore Penguins Hub subscription: {err}"));
+                }
+            }
+        }
+        if let Some(side_sub) = self.last_side_subscription.clone() {
+            match self.send_and_await(side_sub) {
+                Ok(HubResponse::Thread(Some(snap))) => {
+                    self.queued_events.push_back(HubEvent::ThreadUpdated(snap));
+                }
+                Ok(HubResponse::Thread(None)) => {}
+                Ok(HubResponse::Error(err)) | Err(err) => {
+                    self.reset_broken_stream();
+                    return Err(format!(
+                        "Restore Penguins Hub side chat subscription: {err}"
+                    ));
+                }
+                Ok(_) => {
+                    self.reset_broken_stream();
+                    return Err(
+                        "Restore Penguins Hub side chat subscription: Unexpected Hub subscription response."
+                            .into(),
+                    );
                 }
             }
         }
@@ -244,16 +278,40 @@ impl UnixSocketHubClient {
 
 impl HubClient for UnixSocketHubClient {
     fn request(&mut self, req: HubRequest) -> Result<HubResponse, String> {
-        if matches!(
-            req,
-            HubRequest::SubscribeSidebar | HubRequest::SubscribeThread { .. }
-        ) {
-            self.last_subscription = Some(req.clone());
+        match &req {
+            HubRequest::SubscribeSidebar => {
+                self.last_subscription = Some(req.clone());
+                self.last_side_subscription = None;
+            }
+            HubRequest::SubscribeThread {
+                pane_id,
+                env_id,
+                thread_id,
+                ..
+            } => {
+                let parent_changed = match &self.last_subscription {
+                    Some(HubRequest::SubscribeThread {
+                        pane_id: prev_pane,
+                        env_id: prev_env,
+                        thread_id: prev_tid,
+                        ..
+                    }) => prev_pane != pane_id || prev_env != env_id || prev_tid != thread_id,
+                    _ => true,
+                };
+                if parent_changed {
+                    self.last_side_subscription = None;
+                }
+                self.last_subscription = Some(req.clone());
+            }
+            HubRequest::BindClientWindow { .. } => {
+                self.last_window_binding = Some(req.clone());
+            }
+            _ => {}
         }
         if self.disconnected {
             self.reconnect()?;
         }
-        let res = self.send_and_await(req.clone());
+        let mut res = self.send_and_await(req.clone());
         if res.is_err() && self.disconnected && !matches!(req, HubRequest::Shutdown) {
             // Reconnect once if the write failed before delivery on a stale socket;
             // do not auto-retry mutations whose reply was lost after write (ADR-0003).
@@ -262,14 +320,24 @@ impl HubClient for UnixSocketHubClient {
                 HubRequest::Ping
                     | HubRequest::SubscribeSidebar
                     | HubRequest::SubscribeThread { .. }
+                    | HubRequest::SubscribeSideChat { .. }
+                    | HubRequest::BindClientWindow { .. }
+                    | HubRequest::WindowSidebarState { .. }
+                    | HubRequest::GetSidebarSnapshot
                     | HubRequest::ListModels { .. }
                     | HubRequest::ListBranches { .. }
                     | HubRequest::ListProjects { .. }
                     | HubRequest::CheckShellJobs { .. }
             ) && self.reconnect().is_ok()
             {
-                return self.send_and_await(req);
+                res = self.send_and_await(req.clone());
             }
+        }
+        // A rejected replacement leaves the previous side subscription live on the Hub.
+        if matches!(res, Ok(HubResponse::Thread(_)))
+            && let HubRequest::SubscribeSideChat { thread_id, .. } = &req
+        {
+            self.last_side_subscription = thread_id.is_some().then_some(req);
         }
         res
     }

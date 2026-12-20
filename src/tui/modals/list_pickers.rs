@@ -145,7 +145,7 @@ impl SkillPickerModal {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Thread Picker modal (Ctrl+T / /threads in standalone or single-pane)
+// 5. Thread Picker modal (Ctrl+F / /threads in standalone or single-pane)
 // ---------------------------------------------------------------------------
 
 pub struct ThreadPickerModal {
@@ -209,10 +209,20 @@ impl ThreadPickerModal {
                     return ModalOutcome::Cancel;
                 };
                 let t = &self.threads[idx];
-                ModalOutcome::Submit(ModalResult::Thread {
-                    env_id: t.env_id.clone(),
-                    thread_id: t.thread_id.clone(),
-                })
+                if t.is_side_chat
+                    && let Some(parent_thread_id) = t.parent_thread_id.clone()
+                {
+                    ModalOutcome::Submit(ModalResult::SideChat {
+                        env_id: t.env_id.clone(),
+                        parent_thread_id,
+                        side_chat_id: t.thread_id.clone(),
+                    })
+                } else {
+                    ModalOutcome::Submit(ModalResult::Thread {
+                        env_id: t.env_id.clone(),
+                        thread_id: t.thread_id.clone(),
+                    })
+                }
             }
         }
     }
@@ -266,10 +276,12 @@ impl ThreadPickerModal {
                         .filter(|b| !b.is_empty())
                         .map(|b| format!(" ({b})"))
                         .unwrap_or_default();
+                    let kind_tag = if t.is_side_chat { " [Side chat]" } else { "" };
                     let text = format!(
-                        "{marker}[{}] {} · {}{branch}",
+                        "{marker}[{}] {}{} · {}{branch}",
                         t.attention.label(),
                         one_line(&t.title),
+                        kind_tag,
                         one_line(&t.project_title)
                     );
                     let style = if active {
