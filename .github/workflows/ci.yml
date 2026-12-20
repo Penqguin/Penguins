@@ -15,7 +15,7 @@ jobs:
   macos-check:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
@@ -35,7 +35,7 @@ jobs:
     # completes the Phase 1 matrix. Produces no release assets or installer entries.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.95.0"
