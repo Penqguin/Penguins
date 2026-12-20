@@ -10,7 +10,7 @@ use penguins::state::WorkspaceState;
 use penguins::tui::sidebar::{Sidebar, SidebarRow, SidebarSection};
 use penguins::tui::standalone::StandaloneHubClient;
 use penguins::tui::thread_pane::ThreadPane;
-use penguins::tui::tree::{TreeModal, TreeOutcome, TreeSelection};
+use penguins::tui::tree::{TreeModal, TreeOutcome};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -541,7 +541,7 @@ fn next_blocked_clears_active_filter_and_reveals_blocked_chat() {
 
 /// Additional live-update identity & ancestor checks:
 /// - Unsettled -> Settled (collapsed default) selects collapsed Settled section.
-/// - Deleted child in TreeModal selects its parent thread rather than an unrelated index.
+/// - Deleted child in TreeModal clears selection until the user navigates.
 #[test]
 fn live_update_movement_and_deletion_select_meaningful_ancestors() {
     // 1. Sidebar: Unsettled -> Settled (collapsed by default) selects collapsed Settled section.
@@ -591,7 +591,7 @@ fn live_update_movement_and_deletion_select_meaningful_ancestors() {
         Some("u-parent")
     );
 
-    // 3. TreeModal: Selected child deleted by live update selects its parent thread.
+    // 3. TreeModal: Deleting a selected child must not redirect Enter.
     let mut tree = TreeModal::new(base.projects.clone(), None);
     // Initial selection is `u-child` (Blocked).
     let mut without_child = base.projects;
@@ -599,9 +599,6 @@ fn live_update_movement_and_deletion_select_meaningful_ancestors() {
     tree.update_projects(without_child);
     assert_eq!(
         tree.handle_key(key(KeyCode::Enter, KeyModifiers::NONE)),
-        TreeOutcome::Open(TreeSelection::Thread {
-            env_id: "local".into(),
-            thread_id: "u-parent".into(),
-        })
+        TreeOutcome::Continue
     );
 }

@@ -12,7 +12,7 @@ pub mod side_chat;
 pub mod sidebar;
 pub mod standalone;
 pub mod thread_pane;
-mod thread_search;
+pub mod thread_search;
 pub mod tree;
 
 pub use composer::{ComposerAction, ComposerFocus, ComposerState, NewThreadOptions};

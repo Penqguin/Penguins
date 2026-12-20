@@ -5,8 +5,8 @@
 //! Selecting a Side chat returns its parent Thread alongside it so both open together.
 
 use super::thread_search::{
-    DescendantSummary, SearchContext, SearchQuery, SidebarSection, classify_root,
-    tree_initial_select_rank,
+    DescendantSummary, MonitoringSummary, SearchContext, SearchQuery, SidebarSection,
+    classify_root, tree_initial_select_rank,
 };
 use crate::one_line;
 use crate::protocol::{AttentionState, SidebarProjectNode, SidebarThreadNode, ThreadMeta};
@@ -87,6 +87,7 @@ impl TreeRow {
 pub struct TreeModal {
     projects: Vec<SidebarProjectNode>,
     rows: Vec<TreeRow>,
+    summary: MonitoringSummary,
     selected: usize,
     scroll_offset: usize,
     collapsed_projects: BTreeSet<String>,
@@ -102,6 +103,7 @@ impl TreeModal {
         let mut modal = Self {
             projects,
             rows: Vec::new(),
+            summary: MonitoringSummary::default(),
             selected: 0,
             scroll_offset: 0,
             collapsed_projects: BTreeSet::new(),
@@ -118,6 +120,11 @@ impl TreeModal {
 
     pub fn is_filtering(&self) -> bool {
         !SearchQuery::parse(&self.search_query).is_empty()
+    }
+
+    /// Returns triage-derived monitoring counts for the current filtered snapshot (ADR-0014).
+    pub fn monitoring_summary(&self) -> MonitoringSummary {
+        self.summary.clone()
     }
 
     /// Selects attention first (`Blocked` > `Failed` > `DoneUnread` > deferred/queued),
@@ -178,17 +185,12 @@ impl TreeModal {
     /// Updates live Attention states and hierarchy without stealing focus or resetting search.
     pub fn update_projects(&mut self, projects: Vec<SidebarProjectNode>) {
         let prev_identity = self.rows.get(self.selected).map(TreeRow::identity);
-        let prev_ancestors = prev_identity
-            .as_ref()
-            .map(|id| self.ancestor_identities(id))
-            .unwrap_or_default();
         self.projects = projects;
         self.rebuild_rows();
-        let new_ancestors = prev_identity
-            .as_ref()
-            .map(|id| self.ancestor_identities(id))
-            .unwrap_or_default();
-        self.restore_selection(&[prev_identity], &[&new_ancestors, &prev_ancestors]);
+        // One past the end leaves no actionable row after a live removal.
+        self.selected = prev_identity
+            .and_then(|id| self.rows.iter().position(|r| r.identity() == id))
+            .unwrap_or(self.rows.len());
     }
 
     fn clear_search(&mut self) {
@@ -259,6 +261,7 @@ impl TreeModal {
 
     pub fn rebuild_rows(&mut self) {
         let query = SearchQuery::parse(&self.search_query);
+        self.summary = MonitoringSummary::from_projects(&self.projects, &query);
         let filtering = !query.is_empty();
         let mut rows = Vec::new();
         for proj in &self.projects {
@@ -567,11 +570,17 @@ impl TreeModal {
                 } else {
                     TreeOutcome::Open(TreeSelection::Thread {
                         env_id,
-                        thread_id: meta.thread_id,
+                        thread_id: if meta.is_subagent() {
+                            meta.effective_parent_id()
+                                .unwrap_or(&meta.thread_id)
+                                .to_owned()
+                        } else {
+                            meta.thread_id
+                        },
                     })
                 }
             }
-            None => TreeOutcome::Close,
+            None => TreeOutcome::Continue,
         }
     }
 
@@ -580,11 +589,13 @@ impl TreeModal {
             return;
         }
         frame.render_widget(Clear, area);
+        let summary = self.monitoring_summary().format_compact();
+        let title = format!(" Thread Tree (/tree) · {summary} ");
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(theme.accent())
-            .title(Span::styled(" Thread Tree (/tree) ", theme.accent_bold()));
+            .title(Span::styled(title, theme.accent_bold()));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 

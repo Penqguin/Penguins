@@ -1,7 +1,8 @@
 //! Shared thread classification, sorting, descendant summaries, and fuzzy/status search
 //! used by both [`super::sidebar::Sidebar`] and [`super::tree::TreeModal`].
 
-use crate::protocol::{AttentionState, SidebarThreadNode, WorkflowSummary};
+use crate::protocol::{AttentionState, SidebarProjectNode, SidebarThreadNode, WorkflowSummary};
+use std::collections::BTreeSet;
 
 /// Disjoint top-level Sidebar section for each root thread per Environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -184,15 +185,161 @@ pub struct SearchQuery {
     terms: Vec<SearchTerm>,
 }
 
+/// Triage-derived monitoring counts computed from the same snapshot and filter as Sidebar/Tree (ADR-0014).
+///
+/// Counts each running job once by `(env_id, thread_id)`. A parent highlighted by a blocked
+/// descendant (`bubbled_blocked`) raises attention without becoming an extra running job.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MonitoringSummary {
+    pub running_jobs: usize,
+    pub blocked: usize,
+    pub failed: usize,
+    pub unread: usize,
+    pub deferred: usize,
+    pub queued: usize,
+    pub unsettled_roots: usize,
+    pub settled_roots: usize,
+    pub visible_threads: usize,
+}
+
+impl MonitoringSummary {
+    pub fn from_projects(projects: &[SidebarProjectNode], query: &SearchQuery) -> Self {
+        let mut out = Self::default();
+        let mut running_ids: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut seen_ids: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut roots = BTreeSet::new();
+        for proj in projects {
+            for root in &proj.threads {
+                let root_section = classify_root(root);
+                let ctx = SearchContext {
+                    env_label: &proj.env_id,
+                    project_title: &proj.title,
+                    root_section,
+                    ancestors: &[],
+                };
+                if !query.match_node(root, &ctx).visible
+                    || !roots.insert((&proj.env_id, &root.meta.thread_id))
+                {
+                    continue;
+                }
+                match root_section {
+                    SidebarSection::Unsettled => out.unsettled_roots += 1,
+                    SidebarSection::Settled => out.settled_roots += 1,
+                    SidebarSection::Running => {}
+                }
+                Self::visit(
+                    &proj.env_id,
+                    &proj.title,
+                    root_section,
+                    root,
+                    &[],
+                    query,
+                    &mut running_ids,
+                    &mut seen_ids,
+                    &mut out,
+                );
+            }
+        }
+        out.running_jobs = running_ids.len();
+        out.visible_threads = seen_ids.len();
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn visit(
+        env_id: &str,
+        project_title: &str,
+        root_section: SidebarSection,
+        node: &SidebarThreadNode,
+        ancestors: &[&SidebarThreadNode],
+        query: &SearchQuery,
+        running_ids: &mut BTreeSet<(String, String)>,
+        seen_ids: &mut BTreeSet<(String, String)>,
+        out: &mut Self,
+    ) {
+        let ctx = SearchContext {
+            env_label: env_id,
+            project_title,
+            root_section,
+            ancestors,
+        };
+        if query.node_matches(node, &ctx) {
+            let key = (env_id.to_owned(), node.meta.thread_id.clone());
+            if seen_ids.insert(key.clone()) {
+                if is_node_actively_running(node) {
+                    running_ids.insert(key);
+                }
+                match node.attention.state {
+                    AttentionState::Blocked => out.blocked += 1,
+                    AttentionState::Failed => out.failed += 1,
+                    AttentionState::DoneUnread => out.unread += 1,
+                    AttentionState::Working | AttentionState::Idle => {}
+                }
+                if node.attention.has_deferred {
+                    out.deferred += 1;
+                }
+                out.queued += node.attention.queued_count;
+            }
+        }
+        let mut next_ancestors = Vec::with_capacity(ancestors.len() + 1);
+        next_ancestors.extend_from_slice(ancestors);
+        next_ancestors.push(node);
+        for child in &node.children {
+            Self::visit(
+                env_id,
+                project_title,
+                root_section,
+                child,
+                &next_ancestors,
+                query,
+                running_ids,
+                seen_ids,
+                out,
+            );
+        }
+    }
+
+    pub fn format_compact(&self) -> String {
+        let mut parts = Vec::new();
+        if self.running_jobs > 0 {
+            parts.push(format!("{} run", self.running_jobs));
+        }
+        if self.blocked > 0 {
+            parts.push(format!("{} blk", self.blocked));
+        }
+        if self.failed > 0 {
+            parts.push(format!("{} fail", self.failed));
+        }
+        if self.unread > 0 {
+            parts.push(format!("{} unrd", self.unread));
+        }
+        if self.unsettled_roots > 0 {
+            parts.push(format!("{} uns", self.unsettled_roots));
+        }
+        if self.settled_roots > 0 {
+            parts.push(format!("{} set", self.settled_roots));
+        }
+        if parts.is_empty() {
+            "0".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SearchTerm {
     IsRunning,
     IsUnread,
     IsBlocked,
     IsFailed,
+    IsDeferred,
     IsSide,
+    IsSubagent,
     IsUnsettled,
     IsSettled,
+    Project(String),
+    Branch(String),
     Text(String),
 }
 
@@ -224,10 +371,20 @@ impl SearchQuery {
                 "is:unread" => SearchTerm::IsUnread,
                 "is:blocked" => SearchTerm::IsBlocked,
                 "is:failed" => SearchTerm::IsFailed,
+                "is:deferred" => SearchTerm::IsDeferred,
                 "is:side" => SearchTerm::IsSide,
+                "is:subagent" => SearchTerm::IsSubagent,
                 "is:unsettled" => SearchTerm::IsUnsettled,
                 "is:settled" => SearchTerm::IsSettled,
-                other => SearchTerm::Text(other.to_owned()),
+                other => {
+                    if let Some(proj) = other.strip_prefix("project:") {
+                        SearchTerm::Project(proj.to_owned())
+                    } else if let Some(branch) = other.strip_prefix("branch:") {
+                        SearchTerm::Branch(branch.to_owned())
+                    } else {
+                        SearchTerm::Text(other.to_owned())
+                    }
+                }
             })
             .collect();
         Self { terms }
@@ -258,7 +415,13 @@ impl SearchQuery {
             SearchTerm::IsUnread => wf.attention == AttentionState::DoneUnread,
             SearchTerm::IsBlocked => wf.attention == AttentionState::Blocked,
             SearchTerm::IsFailed => wf.attention == AttentionState::Failed,
-            SearchTerm::IsSide | SearchTerm::IsUnsettled | SearchTerm::IsSettled => false,
+            SearchTerm::IsDeferred
+            | SearchTerm::IsSide
+            | SearchTerm::IsSubagent
+            | SearchTerm::IsUnsettled
+            | SearchTerm::IsSettled
+            | SearchTerm::Project(_)
+            | SearchTerm::Branch(_) => false,
             SearchTerm::Text(needle) => {
                 fuzzy_matches(&wf.title, needle)
                     || fuzzy_matches(&wf.status, needle)
@@ -319,9 +482,20 @@ impl SearchQuery {
             SearchTerm::IsUnread => node.attention.state == AttentionState::DoneUnread,
             SearchTerm::IsBlocked => node.attention.state == AttentionState::Blocked,
             SearchTerm::IsFailed => node.attention.state == AttentionState::Failed,
+            SearchTerm::IsDeferred => node.attention.has_deferred,
             SearchTerm::IsSide => node.meta.is_side_chat(),
+            SearchTerm::IsSubagent => node.meta.is_subagent(),
             SearchTerm::IsUnsettled => ctx.root_section == SidebarSection::Unsettled,
             SearchTerm::IsSettled => ctx.root_section == SidebarSection::Settled,
+            SearchTerm::Project(needle) => {
+                fuzzy_matches(ctx.project_title, needle)
+                    || fuzzy_matches(&node.meta.project_id, needle)
+            }
+            SearchTerm::Branch(needle) => node
+                .meta
+                .branch
+                .as_deref()
+                .is_some_and(|b| fuzzy_matches(b, needle)),
             SearchTerm::Text(needle) => {
                 node_text_matches(node, needle)
                     || fuzzy_matches(ctx.project_title, needle)
@@ -339,8 +513,15 @@ impl SearchQuery {
             SearchTerm::IsUnread => node.attention.state == AttentionState::DoneUnread,
             SearchTerm::IsBlocked => node.attention.state == AttentionState::Blocked,
             SearchTerm::IsFailed => node.attention.state == AttentionState::Failed,
+            SearchTerm::IsDeferred => node.attention.has_deferred,
             SearchTerm::IsSide => node.meta.is_side_chat(),
-            SearchTerm::IsUnsettled | SearchTerm::IsSettled => false,
+            SearchTerm::IsSubagent => node.meta.is_subagent(),
+            SearchTerm::Branch(needle) => node
+                .meta
+                .branch
+                .as_deref()
+                .is_some_and(|b| fuzzy_matches(b, needle)),
+            SearchTerm::IsUnsettled | SearchTerm::IsSettled | SearchTerm::Project(_) => false,
             SearchTerm::Text(needle) => node_text_matches(node, needle),
         })
     }
