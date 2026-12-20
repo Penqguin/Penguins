@@ -17,12 +17,31 @@ A workspace registered in an Environment that groups related threads.
 **Thread**  
 A conversation stored by an Environment that can be resumed from Penguins or another T3 Code client.
 
+**Running job**
+A Turn in progress on a Thread, Side chat or subagent.
+
+**Unsettled chat**
+A conversation that T3 still considers open, including one with no running job.
+
+**Settled chat**
+A conversation marked settled in T3 that remains available in history.
+
+**New chat**
+A conversation being prepared before the first message is sent. It has no saved Thread yet.
+
+**Side chat**
+A user-initiated conversation linked to a parent Thread. It has its own Transcript and Draft and can continue while the parent is working.
+_Avoid_: Subagent
+
 **Focused thread**  
 The thread bound to the currently focused Thread pane.  
 _Avoid_: Active thread (ambiguous when multiple Thread panes are open side-by-side)
 
-**Sidebar**  
-The docked tmux pane listing Environments, Projects, Threads (with collapsible subagent trees), and active Workflows with live Attention states.
+**Sidebar**
+The window’s left navigation area for Environments, Projects, Threads and active Workflows with live Attention states.
+
+**Side chat sidebar**
+The right navigation area for Side chats belonging to the selected conversation.
 
 **Thread pane**  
 An alt-screen Penguins pane bound to a single Thread, showing its Transcript, activity, and Composer.
@@ -56,6 +75,9 @@ A request within a turn for the user to make an approval decision or answer a qu
 
 **Deferred request**\
 A pending request whose prompt the user has dismissed in Penguins. It remains pending in T3 Code until resolved and can be reopened without losing the Draft.
+
+**Unconfirmed send**
+A message whose receipt by the Environment is uncertain. It may already have started a Turn or become a Queued follow-up.
 
 **Queued follow-up**  
 A message T3 Code has accepted for a later turn in the same thread.
