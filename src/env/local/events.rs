@@ -14,10 +14,19 @@ impl LocalEnvironment {
         &mut self,
         timeout: Duration,
     ) -> Result<Vec<EnvEvent>, EnvironmentError> {
+        if self.revoked {
+            return Err(EnvironmentError::Auth(
+                "Remote credentials expired or revoked.".into(),
+            ));
+        }
         if !self.pending_events.is_empty() {
             return Ok(std::mem::take(&mut self.pending_events));
         }
         if !self.connected {
+            if self.kind == EnvironmentKind::Remote && timeout.is_zero() {
+                // Never run synchronous remote reconnect I/O while Hub holds its shared Core lock.
+                return Ok(Vec::new());
+            }
             self.reconnect()?;
             return Ok(std::mem::take(&mut self.pending_events));
         }
@@ -56,6 +65,9 @@ impl LocalEnvironment {
                         | tungstenite::Error::AlreadyClosed
                         | tungstenite::Error::Io(_)
                 ) {
+                    if self.kind == EnvironmentKind::Remote && timeout.is_zero() {
+                        return Ok(Vec::new());
+                    }
                     self.reconnect()?;
                     return Ok(std::mem::take(&mut self.pending_events));
                 }
@@ -63,11 +75,32 @@ impl LocalEnvironment {
             }
         };
 
-        if let Message::Text(text) = msg {
-            self.receive_poll_batch(&text)?;
-            Ok(std::mem::take(&mut self.pending_events))
-        } else {
-            Ok(Vec::new())
+        match msg {
+            Message::Text(text) => {
+                if self.kind == EnvironmentKind::Remote && timeout.is_zero() {
+                    if let Err(err) = self.socket.get_ref().set_nonblocking(true) {
+                        self.mark_disconnected();
+                        return Err(transport(err));
+                    }
+                    let res = self.receive_poll_batch(&text);
+                    if res.is_ok() {
+                        let _ = self.socket.get_ref().set_nonblocking(false);
+                    }
+                    res?;
+                } else {
+                    self.receive_poll_batch(&text)?;
+                }
+                Ok(std::mem::take(&mut self.pending_events))
+            }
+            Message::Close(_) => {
+                self.mark_disconnected();
+                if self.kind == EnvironmentKind::Remote && timeout.is_zero() {
+                    return Ok(Vec::new());
+                }
+                self.reconnect()?;
+                Ok(std::mem::take(&mut self.pending_events))
+            }
+            _ => Ok(Vec::new()),
         }
     }
 

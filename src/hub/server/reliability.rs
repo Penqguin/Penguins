@@ -4,8 +4,20 @@ use super::dispatch::refresh_shell_snapshot;
 use super::{Core, OutboundTarget};
 use crate::env::{EnvironmentError, correlate_sent_message, generate_client_message_id};
 use crate::protocol::{
-    CreateSideChatSpec, CreateThreadSpec, HubEvent, HubResponse, SendDispatchResult,
+    CreateSideChatSpec, CreateThreadSpec, EnvironmentKind, HubEvent, HubResponse,
+    SendDispatchResult,
 };
+
+pub(super) fn remote_read_only_guard(core: &Core, env_id: &str, operation: &str) -> Option<String> {
+    core.environments
+        .get(env_id)
+        .is_some_and(|env| env.summary().kind == EnvironmentKind::Remote)
+        .then(|| {
+            format!(
+                "Remote Environment `{env_id}` is read-only ({operation} is disabled until remote Phase 3 passes)."
+            )
+        })
+}
 
 pub(super) fn dispatch_create_thread(
     core: &mut Core,
@@ -13,6 +25,9 @@ pub(super) fn dispatch_create_thread(
     outgoing: &mut Vec<(OutboundTarget, HubEvent)>,
 ) -> HubResponse {
     let env_id = spec.env_id.clone();
+    if let Some(reason) = remote_read_only_guard(core, &env_id, "create_thread") {
+        return HubResponse::Error(reason);
+    }
     let res = core
         .environments
         .get_mut(&env_id)
@@ -44,6 +59,9 @@ pub(super) fn dispatch_create_side_chat(
     outgoing: &mut Vec<(OutboundTarget, HubEvent)>,
 ) -> HubResponse {
     let env_id = spec.env_id.clone();
+    if let Some(reason) = remote_read_only_guard(core, &env_id, "create_side_chat") {
+        return HubResponse::Error(reason);
+    }
     let fallback_target = spec.target_thread_id.clone();
     let res = core
         .environments
@@ -135,6 +153,9 @@ pub(super) fn dispatch_send_message(
     let message_id = client_message_id
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(generate_client_message_id);
+    if let Some(reason) = remote_read_only_guard(core, &env_id, "send_message") {
+        return HubResponse::SendOutcome(SendDispatchResult::Rejected { reason });
+    }
     let Some(env) = core.environments.get_mut(&env_id) else {
         return HubResponse::SendOutcome(SendDispatchResult::PreWriteFailed {
             reason: "Unknown environment".into(),
@@ -173,6 +194,9 @@ pub(super) fn reconcile_send(
     client_message_id: String,
     text: String,
 ) -> HubResponse {
+    if let Some(reason) = remote_read_only_guard(core, &env_id, "reconcile_send") {
+        return HubResponse::SendOutcome(SendDispatchResult::Rejected { reason });
+    }
     let Some(env) = core.environments.get_mut(&env_id) else {
         return HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
             env_id,

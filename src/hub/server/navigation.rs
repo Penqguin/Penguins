@@ -383,6 +383,14 @@ fn thread_pane_command(
     )
 }
 
+pub(super) fn scoped_thread_window_tag(env_id: &str, thread_id: &str) -> String {
+    if env_id == "local" {
+        thread_id.to_owned()
+    } else {
+        format!("{env_id}:{thread_id}")
+    }
+}
+
 pub(super) fn prepare_thread_window(
     core: &mut Core,
     env_id: &str,
@@ -393,10 +401,11 @@ pub(super) fn prepare_thread_window(
         .get_mut(env_id)
         .ok_or_else(|| "Unknown environment".to_owned())
         .and_then(|env| env.fetch_thread(thread_id).map_err(|e| e.to_string()))?;
+    let win_tag = scoped_thread_window_tag(env_id, thread_id);
     let win_key = WorkspaceState::scoped_window_key(
         core.tmux_socket.as_deref(),
         &core.session,
-        &format!("thread-{thread_id}"),
+        &format!("thread-{win_tag}"),
     );
     let saved_state = core
         .state_path
@@ -414,18 +423,23 @@ pub(super) fn prepare_thread_window(
         .as_ref()
         .ok_or_else(|| "No tmux runner is configured for this Hub.".to_owned())?;
     let layout = TmuxLayout::new(runner, core.session.clone());
-    if let Some(win_id) = layout.thread_window_id(thread_id) {
+    if let Some(win_id) = layout.thread_window_id(&win_tag) {
         layout.select_window_id(&win_id)?;
-        core.triage.set_open_window(thread_id, true);
+        core.triage.set_open_window(&win_tag, true);
         return Ok(());
     }
-    let directory = PathBuf::from(
+    let raw_dir = PathBuf::from(
         thread
             .meta
             .worktree_path
             .as_deref()
             .unwrap_or(&thread.project_root),
     );
+    let directory = if env_id != "local" && !raw_dir.exists() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+    } else {
+        raw_dir
+    };
     core.pane_counter += 1;
     let pane_id = format!("thread-{}", core.pane_counter);
     let sidebar = core
@@ -435,7 +449,7 @@ pub(super) fn prepare_thread_window(
     let scope = WorkspaceState::tmux_scope_key(core.tmux_socket.as_deref(), &core.session);
     let thread_pane = thread_pane_command(&core.socket_path, &pane_id, env_id, thread_id, &scope);
     let created = layout.promote_thread_with_sidebar(
-        thread_id,
+        &win_tag,
         &pane_id,
         &directory,
         &sidebar,
@@ -444,13 +458,13 @@ pub(super) fn prepare_thread_window(
         sidebar_visible,
     )?;
     if created {
-        if let Some(win_id) = layout.thread_window_id(thread_id) {
+        if let Some(win_id) = layout.thread_window_id(&win_tag) {
             core.last_focused_pane_by_window
                 .insert(win_id, pane_id.clone());
         }
         core.last_focused_pane_id = Some(pane_id);
     }
-    core.triage.set_open_window(thread_id, true);
+    core.triage.set_open_window(&win_tag, true);
     Ok(())
 }
 
@@ -474,8 +488,9 @@ pub(super) fn split_thread_in_tmux(
         .as_ref()
         .ok_or_else(|| "No tmux runner is configured for this Hub.".to_owned())?;
     let layout = TmuxLayout::new(runner, core.session.clone());
+    let win_tag = scoped_thread_window_tag(env_id, &anchor);
     let win_id = layout
-        .thread_window_id(&anchor)
+        .thread_window_id(&win_tag)
         .ok_or_else(|| format!("Could not resolve thread window for `{anchor}`."))?;
     spawn_chat(core, win_id, env_id, thread_id, vertical)
 }
@@ -506,13 +521,18 @@ fn spawn_chat(
         .get_mut(env_id)
         .ok_or_else(|| "Unknown environment".to_owned())
         .and_then(|env| env.fetch_thread(thread_id).map_err(|e| e.to_string()))?;
-    let directory = PathBuf::from(
+    let raw_dir = PathBuf::from(
         thread
             .meta
             .worktree_path
             .as_deref()
             .unwrap_or(&thread.project_root),
     );
+    let directory = if env_id != "local" && !raw_dir.exists() {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+    } else {
+        raw_dir
+    };
     core.pane_counter += 1;
     let pane_id = format!("split-{}", core.pane_counter);
     let scope = WorkspaceState::tmux_scope_key(core.tmux_socket.as_deref(), &core.session);

@@ -47,6 +47,12 @@ impl AuthKind {
     pub(super) fn is_managed_local(&self) -> bool {
         matches!(self, Self::ManagedLocal(_))
     }
+
+    pub(super) fn clear_token(&mut self) {
+        if let Self::Provided(token) = self {
+            token.clear();
+        }
+    }
 }
 
 pub(super) fn thread_sub_key(thread_id: &str) -> String {
@@ -131,11 +137,20 @@ pub(super) fn connect(
     token: &str,
     require_loopback: bool,
 ) -> Result<Socket, EnvironmentError> {
+    connect_with_timeout(origin, token, require_loopback, Duration::from_secs(5))
+}
+
+pub(super) fn connect_with_timeout(
+    origin: &str,
+    token: &str,
+    require_loopback: bool,
+    connect_timeout: Duration,
+) -> Result<Socket, EnvironmentError> {
     let address = validate_destination(origin, require_loopback)?;
-    let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(5)).map_err(unavailable)?;
-    tcp.set_read_timeout(Some(Duration::from_millis(250)))
+    let tcp = TcpStream::connect_timeout(&address, connect_timeout).map_err(unavailable)?;
+    tcp.set_read_timeout(Some(connect_timeout.min(Duration::from_millis(250))))
         .map_err(transport)?;
-    tcp.set_write_timeout(Some(Duration::from_secs(5)))
+    tcp.set_write_timeout(Some(connect_timeout))
         .map_err(transport)?;
     let mut request = format!("ws://{address}/ws?orchestrationProtocol=2")
         .into_client_request()
@@ -146,7 +161,17 @@ pub(super) fn connect(
             .parse()
             .map_err(|_| EnvironmentError::Auth("Invalid bearer authorization header.".into()))?,
     );
-    let (socket, _) = client(request, tcp).map_err(transport)?;
+    let (socket, _) = client(request, tcp).map_err(|err| {
+        if let tungstenite::HandshakeError::Failure(tungstenite::Error::Http(ref resp)) = err
+            && matches!(resp.status().as_u16(), 401 | 403)
+        {
+            return EnvironmentError::Auth(format!(
+                "WebSocket handshake rejected with HTTP {}.",
+                resp.status().as_u16()
+            ));
+        }
+        transport(err)
+    })?;
     Ok(socket)
 }
 

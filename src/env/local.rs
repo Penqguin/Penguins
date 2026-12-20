@@ -45,9 +45,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use transport::{
-    AuthKind, RuntimeFile, SCOPES, SHELL_SUB_KEY, Socket, connect, resubscribe_socket,
-    shell_subscription, thread_sub_key, thread_subscription, unavailable, validate_destination,
-    write_frame,
+    AuthKind, RuntimeFile, SCOPES, SHELL_SUB_KEY, Socket, connect, connect_with_timeout,
+    resubscribe_socket, shell_subscription, thread_sub_key, thread_subscription, unavailable,
+    validate_destination, write_frame,
 };
 
 /// Persistent multiplexed WebSocket [`Environment`] adapter for T3 Code v0.1.14+.
@@ -70,6 +70,8 @@ pub struct LocalEnvironment {
     request_trackers: HashMap<String, Requests>,
     thread_activity: HashMap<String, ThreadActivity>,
     connected: bool,
+    revoked: bool,
+    socket_write_failed: bool,
 }
 
 struct ThreadActivity {
@@ -180,6 +182,8 @@ impl LocalEnvironment {
             request_trackers: HashMap::new(),
             thread_activity: HashMap::new(),
             connected: true,
+            revoked: false,
+            socket_write_failed: false,
         })
     }
 
@@ -190,6 +194,11 @@ impl LocalEnvironment {
     }
 
     fn ensure_authenticated(&mut self) -> Result<(), EnvironmentError> {
+        if self.revoked {
+            return Err(EnvironmentError::Auth(
+                "Remote credentials expired or revoked.".into(),
+            ));
+        }
         if !self.connected {
             return self.reconnect();
         }
@@ -221,6 +230,7 @@ impl LocalEnvironment {
             });
         }
         self.socket = new_socket;
+        self.socket_write_failed = false;
         self.auth = AuthKind::ManagedLocal(new_session);
         self.auth_created = Instant::now();
         self.tracker = new_tracker;
@@ -236,8 +246,44 @@ impl LocalEnvironment {
         Ok(rpc_value(&exit))
     }
 
+    fn try_connect_once(
+        &mut self,
+        require_loopback: bool,
+        timeout: Duration,
+    ) -> Result<(), EnvironmentError> {
+        let mut socket =
+            connect_with_timeout(&self.origin, self.auth.token(), require_loopback, timeout)?;
+        let mut tracker = RpcTracker::default();
+        resubscribe_socket(
+            &mut socket,
+            &mut tracker,
+            self.shell_subscribed,
+            &self.tracked_threads,
+        )?;
+        self.socket = socket;
+        self.socket_write_failed = false;
+        self.tracker = tracker;
+        self.reset_stream_state();
+        self.connected = true;
+        self.pending_events.push(EnvEvent::ConnectionChanged {
+            connected: true,
+            message: None,
+        });
+        Ok(())
+    }
+
     fn reconnect(&mut self) -> Result<(), EnvironmentError> {
+        if self.revoked {
+            return Err(EnvironmentError::Auth(
+                "Remote credentials expired or revoked.".into(),
+            ));
+        }
         let require_loopback = self.auth.is_managed_local();
+        let max_attempts = if self.kind == EnvironmentKind::Remote {
+            1
+        } else {
+            5
+        };
         if self.auth.is_managed_local()
             && self.auth_created.elapsed() >= Duration::from_secs(55 * 60)
         {
@@ -247,31 +293,9 @@ impl LocalEnvironment {
             self.auth_created = Instant::now();
         }
         let mut last = None;
-        for attempt in 0..5 {
-            match connect(&self.origin, self.auth.token(), require_loopback) {
-                Ok(mut socket) => {
-                    let mut tracker = RpcTracker::default();
-                    if let Err(err) = resubscribe_socket(
-                        &mut socket,
-                        &mut tracker,
-                        self.shell_subscribed,
-                        &self.tracked_threads,
-                    ) {
-                        self.mark_disconnected();
-                        last = Some(err);
-                        std::thread::sleep(Duration::from_millis(100 * (1 << attempt)));
-                        continue;
-                    }
-                    self.socket = socket;
-                    self.tracker = tracker;
-                    self.reset_stream_state();
-                    self.connected = true;
-                    self.pending_events.push(EnvEvent::ConnectionChanged {
-                        connected: true,
-                        message: None,
-                    });
-                    return Ok(());
-                }
+        for attempt in 0..max_attempts {
+            match self.try_connect_once(require_loopback, Duration::from_secs(5)) {
+                Ok(()) => return Ok(()),
                 Err(error) => {
                     self.mark_disconnected();
                     if matches!(
@@ -281,7 +305,9 @@ impl LocalEnvironment {
                         return Err(error);
                     }
                     last = Some(error);
-                    std::thread::sleep(Duration::from_millis(100 * (1 << attempt)));
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(Duration::from_millis(100 * (1 << attempt)));
+                    }
                 }
             }
         }
@@ -304,7 +330,7 @@ impl Environment for LocalEnvironment {
             id: self.id.clone(),
             label: self.label.clone(),
             kind: self.kind,
-            connected: self.connected,
+            connected: self.connected && !self.revoked,
             ssh_host: self.ssh_host.clone(),
         }
     }
@@ -900,6 +926,7 @@ impl Environment for LocalEnvironment {
             && self.connected
             && write_frame(&mut self.socket, RpcFrame::Interrupt { id }.encode()).is_err()
         {
+            self.socket_write_failed = true;
             self.mark_disconnected();
         }
         Ok(())
@@ -907,5 +934,19 @@ impl Environment for LocalEnvironment {
 
     fn poll_events(&mut self, timeout: Duration) -> Result<Vec<EnvEvent>, EnvironmentError> {
         self.poll_events_inner(timeout)
+    }
+
+    fn revoke_connection(&mut self) {
+        self.revoked = true;
+        self.auth.clear_token();
+        self.shell_subscribed = false;
+        self.tracked_threads.clear();
+        self.retried_subscriptions.clear();
+        self.pending_events.clear();
+        if !self.socket_write_failed && self.socket.get_ref().set_nonblocking(true).is_ok() {
+            let _ = self.socket.close(None);
+        }
+        let _ = self.socket.get_ref().shutdown(std::net::Shutdown::Both);
+        self.mark_disconnected();
     }
 }

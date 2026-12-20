@@ -567,10 +567,19 @@ fn run() -> Result<(), String> {
         } => {
             let config = Config::load_default();
             let env = LocalEnvironment::discover().map_err(|e| e.to_string())?;
+            let (remotes, warnings) =
+                penguins::env::remote::load_remote_environments(&config.environments);
+            for warning in warnings {
+                eprintln!("penguins: {}", terminal_text(&warning));
+            }
+            let mut environments: Vec<Box<dyn penguins::env::Environment>> =
+                Vec::with_capacity(1 + remotes.len());
+            environments.push(Box::new(env));
+            environments.extend(remotes);
             let runner = Box::new(RealTmux {
                 socket: tmux_socket.clone(),
             });
-            let server = HubServer::new(socket, vec![Box::new(env)])
+            let server = HubServer::new(socket, environments)
                 .with_tmux(session, runner)
                 .with_tmux_socket(tmux_socket)
                 .with_sidebar_width(config.sidebar_width);

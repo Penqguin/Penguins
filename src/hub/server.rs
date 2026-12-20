@@ -26,8 +26,8 @@ mod navigation;
 mod reliability;
 
 use super::socket_path;
-use crate::env::Environment;
-use crate::protocol::HubWireMessage;
+use crate::env::{Environment, EnvironmentError};
+use crate::protocol::{EnvironmentKind, HubWireMessage};
 use crate::tmux::TmuxRunner;
 use crate::triage::TriageEngine;
 use std::collections::HashMap;
@@ -105,8 +105,15 @@ impl HubServer {
         let mut triage = TriageEngine::default();
         let mut map = HashMap::new();
         for mut env in environments {
+            let fetched = env.fetch_shell();
+            if env.summary().kind == EnvironmentKind::Remote
+                && matches!(fetched, Err(EnvironmentError::Auth(_)))
+            {
+                // ADR-0013: never register or publish an unauthenticated remote Environment.
+                continue;
+            }
             triage.set_environment(env.summary());
-            if let Ok(snapshot) = env.fetch_shell() {
+            if let Ok(snapshot) = fetched {
                 triage.update_shell(env.id(), snapshot);
             }
             map.insert(env.id().to_owned(), env);

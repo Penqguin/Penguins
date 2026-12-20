@@ -9,6 +9,7 @@
 //!   ADR-0003 request rechecks never double-dispatch.
 
 pub mod local;
+pub mod remote;
 pub mod rpc;
 
 use crate::protocol::{
@@ -257,4 +258,6 @@ pub trait Environment: Send {
     fn subscribe_thread(&mut self, thread_id: &str) -> Result<(), EnvironmentError>;
     fn unsubscribe_thread(&mut self, thread_id: &str) -> Result<(), EnvironmentError>;
     fn poll_events(&mut self, timeout: Duration) -> Result<Vec<EnvEvent>, EnvironmentError>;
+    /// Revokes cached credentials, drops durable subscriptions, and closes any live transport.
+    fn revoke_connection(&mut self) {}
 }

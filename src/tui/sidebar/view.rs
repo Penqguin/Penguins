@@ -361,11 +361,15 @@ impl Sidebar {
             .focused_thread_id
             .as_deref()
             .is_some_and(|id| id == node.meta.thread_id);
-        let has_window = self
-            .snapshot
-            .open_window_thread_ids
-            .iter()
-            .any(|id| id == &node.meta.thread_id);
+        let has_window = self.snapshot.open_window_thread_ids.iter().any(|id| {
+            if node.meta.env_id == "local" {
+                id == &node.meta.thread_id
+            } else {
+                id.strip_prefix(&node.meta.env_id)
+                    .and_then(|rest| rest.strip_prefix(':'))
+                    == Some(node.meta.thread_id.as_str())
+            }
+        });
         rows.push(SidebarRow::Thread {
             env_id: node.meta.env_id.clone(),
             project_id: node.meta.project_id.clone(),

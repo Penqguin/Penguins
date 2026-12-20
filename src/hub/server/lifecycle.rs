@@ -1,7 +1,8 @@
 use super::super::{FileIdentity, acquire_session_lock_for_uid, current_uid, path_metadata};
+use super::dispatch::sync_env_summary;
 use super::ipc::{client_loop, overlay_triage_attention, send_to_targets};
 use super::{Core, HubServer, OutboundTarget};
-use crate::env::EnvEvent;
+use crate::env::{EnvEvent, EnvironmentError};
 use crate::protocol::HubEvent;
 use crate::tmux::layout::TmuxLayout;
 use std::io::ErrorKind;
@@ -262,51 +263,65 @@ fn poll_environments(core: &Arc<Mutex<Core>>) {
         let Some(env) = core.environments.get_mut(&env_id) else {
             continue;
         };
-        if let Ok(events) = env.poll_events(Duration::ZERO) {
-            for event in events {
-                match event {
-                    EnvEvent::ShellUpdated(snapshot) => {
-                        core.triage.update_shell(&env_id, snapshot);
-                        outgoing.push((
-                            OutboundTarget::AllSidebars,
-                            HubEvent::SidebarUpdated(core.triage.sidebar_snapshot()),
-                        ));
+        match env.poll_events(Duration::ZERO) {
+            Ok(events) => {
+                for event in events {
+                    match event {
+                        EnvEvent::ShellUpdated(snapshot) => {
+                            core.triage.update_shell(&env_id, snapshot);
+                            outgoing.push((
+                                OutboundTarget::AllSidebars,
+                                HubEvent::SidebarUpdated(core.triage.sidebar_snapshot()),
+                            ));
+                        }
+                        EnvEvent::ThreadUpdated(mut snapshot) => {
+                            let meta = snapshot.meta.clone();
+                            core.triage.update_thread(crate::env::ThreadShellRecord {
+                                meta,
+                                pending_request_ids: snapshot
+                                    .pending_requests
+                                    .iter()
+                                    .map(|request| request.id().to_owned())
+                                    .collect(),
+                                queued_count: snapshot.queued_messages.len(),
+                                last_run_failed: snapshot.meta.status == "failed",
+                            });
+                            overlay_triage_attention(&core.triage, &mut snapshot);
+                            let target_env = snapshot.meta.env_id.clone();
+                            let target_tid = snapshot.meta.thread_id.clone();
+                            outgoing.push((
+                                OutboundTarget::ThreadPanes {
+                                    env_id: target_env,
+                                    thread_id: target_tid,
+                                },
+                                HubEvent::ThreadUpdated(snapshot),
+                            ));
+                            outgoing.push((
+                                OutboundTarget::AllSidebars,
+                                HubEvent::SidebarUpdated(core.triage.sidebar_snapshot()),
+                            ));
+                        }
+                        EnvEvent::ConnectionChanged {
+                            connected: _,
+                            message: Some(message),
+                        } => outgoing
+                            .push((OutboundTarget::AllSubscribers, HubEvent::Notice(message))),
+                        EnvEvent::ConnectionChanged { .. } => {}
                     }
-                    EnvEvent::ThreadUpdated(mut snapshot) => {
-                        let meta = snapshot.meta.clone();
-                        core.triage.update_thread(crate::env::ThreadShellRecord {
-                            meta,
-                            pending_request_ids: snapshot
-                                .pending_requests
-                                .iter()
-                                .map(|request| request.id().to_owned())
-                                .collect(),
-                            queued_count: snapshot.queued_messages.len(),
-                            last_run_failed: snapshot.meta.status == "failed",
-                        });
-                        overlay_triage_attention(&core.triage, &mut snapshot);
-                        let target_env = snapshot.meta.env_id.clone();
-                        let target_tid = snapshot.meta.thread_id.clone();
-                        outgoing.push((
-                            OutboundTarget::ThreadPanes {
-                                env_id: target_env,
-                                thread_id: target_tid,
-                            },
-                            HubEvent::ThreadUpdated(snapshot),
-                        ));
-                        outgoing.push((
-                            OutboundTarget::AllSidebars,
-                            HubEvent::SidebarUpdated(core.triage.sidebar_snapshot()),
-                        ));
-                    }
-                    EnvEvent::ConnectionChanged {
-                        connected: _,
-                        message: Some(message),
-                    } => outgoing.push((OutboundTarget::AllSubscribers, HubEvent::Notice(message))),
-                    EnvEvent::ConnectionChanged { .. } => {}
                 }
             }
+            Err(EnvironmentError::Auth(message)) => {
+                let summary = env.summary();
+                core.triage.set_environment(summary);
+                outgoing.push((
+                    OutboundTarget::AllSidebars,
+                    HubEvent::SidebarUpdated(core.triage.sidebar_snapshot()),
+                ));
+                outgoing.push((OutboundTarget::AllSubscribers, HubEvent::Notice(message)));
+            }
+            Err(_) => {}
         }
+        sync_env_summary(&mut core, &env_id, &mut outgoing);
     }
     send_to_targets(&mut core, &outgoing);
 }
