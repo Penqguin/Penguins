@@ -1,0 +1,120 @@
+name: Release (Draft)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-tag:
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        shell: sh
+        run: |
+          set -eu
+          pkg=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)
+          tag="${GITHUB_REF_NAME}"
+          if [ "$tag" != "v$pkg" ]; then
+            printf 'Tag %s does not match Cargo.toml version v%s\n' "$tag" "$pkg" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$pkg" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    needs: verify-tag
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95.0"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Verify version and stage archive + checksum
+        shell: sh
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_VERSION: ${{ needs.verify-tag.outputs.version }}
+        run: |
+          set -eu
+          bin="target/$TARGET/release/penguins"
+          actual=$("$bin" --version)
+          if [ "$actual" != "penguins $EXPECTED_VERSION" ]; then
+            printf 'Expected "penguins %s", got "%s"\n' "$EXPECTED_VERSION" "$actual" >&2
+            exit 1
+          fi
+          mkdir -p dist
+          archive="penguins-$TARGET.tar.gz"
+          tar -C "target/$TARGET/release" -czf "dist/$archive" penguins
+          (
+            cd dist
+            shasum -a 256 "$archive" > "$archive.sha256"
+            shasum -a 256 -c "$archive.sha256"
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  draft-release:
+    # ADR 0012: Only this job gets release write permission. Always creates a draft
+    # requiring manual promotion after Phase 1 smoke evidence and dual-arch checks.
+    needs: [verify-tag, build-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download staged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify all four release assets and checksums
+        shell: sh
+        run: |
+          set -eu
+          cd dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            archive="penguins-$target.tar.gz"
+            test -s "$archive"
+            test -s "$archive.sha256"
+            sha256sum -c "$archive.sha256"
+            tar -tzf "$archive" | grep -qx 'penguins'
+          done
+      - name: Create private draft release (never overwrite published tag)
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          gh release create "$TAG" --draft --verify-tag --generate-notes \
+            dist/penguins-aarch64-apple-darwin.tar.gz \
+            dist/penguins-aarch64-apple-darwin.tar.gz.sha256 \
+            dist/penguins-x86_64-apple-darwin.tar.gz \
+            dist/penguins-x86_64-apple-darwin.tar.gz.sha256
