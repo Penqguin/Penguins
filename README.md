@@ -45,7 +45,7 @@ Closing Penguins leaves any active turn running in T3 Code; queued follow-ups he
 
 - The terminal's normal scrollback holds the session header card (`🐧 Penguins`), user prompts (`›`), Markdown assistant replies (`•`), and completed tool/command/file-change activity cells.
 - While a turn runs, the Thread header shows a penguin waddling back and forth or a compact spinner in narrow panes. The bottom bar shows current activity, elapsed time, and `esc to interrupt`, above a hairline-framed `›` composer and split contextual footer.
-- All color styling uses the terminal's palette with a cyan accent and amber request highlights, and degrades cleanly to plain text with `NO_COLOR`.
+- The interface uses the terminal’s palette with cyan accents and amber request highlights. The snowboarder uses the logo’s colors and switches to monochrome with `NO_COLOR`.
 
 ## Thread and navigation behavior
 

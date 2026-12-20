@@ -427,31 +427,46 @@ impl ThreadPane {
                 self.shortcuts.labels.threads,
                 self.shortcuts.labels.tree
             );
+            let welcome = [
+                Line::from(vec![
+                    Span::styled("  🐧 Welcome to Penguins", self.theme.accent_bold()),
+                    Span::styled(" — New chat", self.theme.dim()),
+                ]),
+                Line::from(vec![
+                    Span::styled("  Project: ", self.theme.dim()),
+                    Span::styled(project_name, self.theme.bold()),
+                    Span::styled(format!(" ({dir})"), self.theme.dim()),
+                ]),
+                Line::styled(
+                    format!("  Model: {model_summary} · No Thread created until first send."),
+                    self.theme.dim(),
+                ),
+                Line::styled(
+                    "  Shift+Tab configures Project, model, reasoning, branch, and worktree.",
+                    self.theme.dim(),
+                ),
+                Line::styled(nav_line, self.theme.dim()),
+            ];
+            let text_width = usize::from(area.width.max(8)) - 2;
+            let text_rows: usize = welcome
+                .iter()
+                .map(|line| {
+                    wrap_styled_line(line, text_width, &continuation_for_line(line, self.theme))
+                        .len()
+                })
+                .sum();
+            let mut lines = crate::tui::mascot::snowboarder(
+                self.theme,
+                area.width,
+                usize::from(area.height).saturating_sub(text_rows),
+            );
+            lines.extend(welcome);
             return vec![RenderedItem {
                 activity_id: None,
                 copy_text: String::new(),
                 code_blocks: Vec::new(),
                 is_assistant: false,
-                lines: crate::tui::mascot::snowboarder(self.theme, area.width, area.height).into_iter().chain([
-                    Line::from(vec![
-                        Span::styled("  🐧 Welcome to Penguins", self.theme.accent_bold()),
-                        Span::styled(" — New chat", self.theme.dim()),
-                    ]),
-                    Line::from(vec![
-                        Span::styled("  Project: ", self.theme.dim()),
-                        Span::styled(project_name, self.theme.bold()),
-                        Span::styled(format!(" ({dir})"), self.theme.dim()),
-                    ]),
-                    Line::styled(
-                        format!("  Model: {model_summary} · No Thread created until first send."),
-                        self.theme.dim(),
-                    ),
-                    Line::styled(
-                        "  Shift+Tab configures Project, model, reasoning, branch, and worktree.",
-                        self.theme.dim(),
-                    ),
-                    Line::styled(nav_line, self.theme.dim()),
-                ]).collect(),
+                lines,
             }];
         };
 
