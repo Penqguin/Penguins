@@ -3,12 +3,12 @@ use crate::commands::Command;
 use crate::models::format_model_selection;
 use crate::one_line;
 use crate::protocol::{
-    CreateThreadSpec, HubClient, HubRequest, HubResponse, RequestDispatchResult,
-    SendDispatchResult, SidebarToggleMode, ThreadCommand, WorkspaceTarget,
+    HubClient, HubRequest, HubResponse, RequestDispatchResult, SendDispatchResult,
+    SidebarToggleMode, ThreadCommand, WorkspaceTarget,
 };
 use crate::requests::Response;
 use crate::state::WorkspaceState;
-use crate::tui::composer::{ComposerAction, NewThreadOptions};
+use crate::tui::composer::ComposerAction;
 use crate::tui::modals::{
     ArchiveDeleteModal, CommandPaletteModal, HelpModal, Modal, ModalResult, ModelPickerModal,
     PaletteAction, PendingRequestCard, ProjectModalChoice, ProjectPickerModal, RenameThreadModal,
@@ -438,11 +438,18 @@ impl ThreadPane {
                 match client.request(HubRequest::ThreadCommand(cmd))? {
                     HubResponse::Error(err) => self.set_toast(err),
                     _ => {
-                        let cleared_pending = self.side_chat.clear_matching_pending_targets(
+                        let dirty_before_clear = self.snapshot_dirty_composer_drafts();
+                        let cleared_side_targets = self.side_chat.clear_matching_pending_targets(
                             &env_id,
                             &thread_id,
                             &mut self.state,
                         );
+                        if cleared_side_targets {
+                            self.pending_save_flush_at = None;
+                            self.advance_written_composer_baselines(dirty_before_clear);
+                        }
+                        let cleared_pending = cleared_side_targets
+                            | self.clear_matching_create_delivery_targets(&env_id, &thread_id);
                         if self.env_id == env_id
                             && self.side_chat.selected_id.as_deref() == Some(thread_id.as_str())
                         {
@@ -723,70 +730,6 @@ impl ThreadPane {
                 Ok(())
             }
         }
-    }
-
-    fn create_thread_and_send(
-        &mut self,
-        prompt: String,
-        options: NewThreadOptions,
-        client: &mut dyn HubClient,
-    ) -> Result<(), String> {
-        let Some(project_id) = self.project_id.clone().or_else(|| {
-            self.projects
-                .iter()
-                .find(|p| p.env_id == self.env_id)
-                .map(|p| p.id.clone())
-        }) else {
-            self.composer.restore_last_draft(&prompt);
-            self.set_toast("No project selected. Use /project first.");
-            return Ok(());
-        };
-        let project_root = self
-            .projects
-            .iter()
-            .find(|p| p.env_id == self.env_id && p.id == project_id)
-            .map(|p| p.workspace_root.clone())
-            .unwrap_or_else(|| self.project_root.clone());
-
-        let spec = CreateThreadSpec {
-            env_id: self.env_id.clone(),
-            project_id: project_id.clone(),
-            project_root,
-            branch: options.branch.clone(),
-            workspace: options.workspace.clone(),
-            model: options.model.clone(),
-            runtime_mode: options.runtime_mode,
-            interaction_mode: options.interaction_mode,
-            prompt: prompt.clone(),
-        };
-        match client.request(HubRequest::ThreadCommand(ThreadCommand::CreateThread(spec))) {
-            Ok(HubResponse::CreatedThread { env_id, thread_id }) => {
-                // Clear new-chat drafts for both the target project and any `None` fallback key.
-                let prev_pid = self.project_id.clone();
-                self.state
-                    .clear_draft(WorkspaceState::draft_new_key(&env_id, Some(&project_id)));
-                if prev_pid.as_deref() != Some(project_id.as_str()) {
-                    self.state
-                        .clear_draft(WorkspaceState::draft_new_key(&env_id, prev_pid.as_deref()));
-                }
-                self.parent_draft_dirty = false;
-                self.project_id = Some(project_id.clone());
-                self.save_project_defaults_from_composer();
-                self.flush_workspace_state_toasted();
-                self.composer.exit_new_thread_mode();
-                self.switch_thread(env_id, Some(thread_id), Some(project_id), client)?;
-            }
-            Ok(HubResponse::Error(err)) => {
-                self.composer.restore_last_draft(&prompt);
-                self.set_toast(format!("Create thread failed (draft preserved): {err}"));
-            }
-            Err(err) => {
-                self.composer.restore_last_draft(&prompt);
-                self.set_toast(format!("Hub disconnected (draft preserved): {err}"));
-            }
-            _ => {}
-        }
-        Ok(())
     }
 
     pub(super) fn dispatch_request_response(

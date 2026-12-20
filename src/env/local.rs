@@ -37,7 +37,8 @@ use crate::requests::{RequestSnapshot, Requests};
 use crate::skills::{Skill, merge_skills, scan_local_skills};
 use crate::t3::ReadSession;
 use decode::{
-    classify_rpc_exit, command_id, parse_skill_with_scope, rpc_value, timestamp, value_to_project,
+    classify_rpc_exit, command_id, derive_uuid_variant, parse_skill_with_scope, rpc_value,
+    timestamp, value_to_project,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -201,7 +202,11 @@ impl LocalEnvironment {
         // durable subscriptions before swapping state so old session revokes on Drop.
         let new_session = ReadSession::issue_scopes(&SCOPES, "1h")
             .map_err(|e| EnvironmentError::Auth(e.to_string()))?;
-        let mut new_socket = connect(&self.origin, &new_session.token, true)?;
+        let mut new_socket =
+            connect(&self.origin, &new_session.token, true).map_err(|err| match err {
+                EnvironmentError::Transport(reason) => EnvironmentError::Unavailable(reason),
+                other => other,
+            })?;
         let mut new_tracker = RpcTracker::default();
         if let Err(err) = resubscribe_socket(
             &mut new_socket,
@@ -210,7 +215,10 @@ impl LocalEnvironment {
             &self.tracked_threads,
         ) {
             self.mark_disconnected();
-            return Err(err);
+            return Err(match err {
+                EnvironmentError::Transport(reason) => EnvironmentError::Unavailable(reason),
+                other => other,
+            });
         }
         self.socket = new_socket;
         self.auth = AuthKind::ManagedLocal(new_session);
@@ -266,14 +274,23 @@ impl LocalEnvironment {
                 }
                 Err(error) => {
                     self.mark_disconnected();
+                    if matches!(
+                        error,
+                        EnvironmentError::Auth(_) | EnvironmentError::Unsupported(_)
+                    ) {
+                        return Err(error);
+                    }
                     last = Some(error);
                     std::thread::sleep(Duration::from_millis(100 * (1 << attempt)));
                 }
             }
         }
         self.mark_disconnected();
-        Err(last
-            .unwrap_or_else(|| EnvironmentError::Unavailable("Could not reconnect to T3.".into())))
+        Err(match last {
+            Some(EnvironmentError::Transport(reason)) => EnvironmentError::Unavailable(reason),
+            Some(other) => other,
+            None => EnvironmentError::Unavailable("Could not reconnect to T3.".into()),
+        })
     }
 }
 
@@ -435,7 +452,14 @@ impl Environment for LocalEnvironment {
         let resolved_model = match &spec.model {
             Some(m) => m.clone(),
             None => {
-                let catalog = self.list_models()?;
+                let catalog = self.list_models().map_err(|err| match err {
+                    EnvironmentError::Transport(reason) | EnvironmentError::Unconfirmed(reason) => {
+                        EnvironmentError::Unavailable(format!(
+                            "Could not load model catalog before launch: {reason}"
+                        ))
+                    }
+                    other => other,
+                })?;
                 catalog.first().map(default_selection).ok_or_else(|| {
                     EnvironmentError::Unavailable(
                         "No model available from T3 server config to launch thread.".into(),
@@ -450,8 +474,22 @@ impl Environment for LocalEnvironment {
         if !resolved_model.options.is_empty() {
             model_selection["options"] = json!(resolved_model.options);
         }
+        let launch_command_id = spec
+            .command_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(command_id);
+        let initial_message_id = spec
+            .client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(command_id);
         let mut payload = json!({
-            "commandId": command_id(),
+            "commandId": launch_command_id,
             "projectId": spec.project_id,
             "title": title,
             "generateTitle": true,
@@ -462,7 +500,7 @@ impl Environment for LocalEnvironment {
         });
         if !spec.prompt.trim().is_empty() {
             payload["initialMessage"] = json!({
-                "messageId": command_id(),
+                "messageId": initial_message_id,
                 "text": spec.prompt,
                 "attachments": [],
             });
@@ -506,6 +544,13 @@ impl Environment for LocalEnvironment {
             .target_thread_id
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
+        let fork_command_id = spec
+            .command_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(command_id);
         let target_thread_id = match spec
             .target_thread_id
             .as_deref()
@@ -514,10 +559,16 @@ impl Environment for LocalEnvironment {
         {
             Some(existing) => existing.to_owned(),
             None => {
-                let target_thread_id = command_id();
-                self.command(json!({
+                let target_thread_id = spec
+                    .command_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(derive_uuid_variant)
+                    .unwrap_or_else(command_id);
+                if let Err(err) = self.command(json!({
                     "type": "thread.fork",
-                    "commandId": command_id(),
+                    "commandId": fork_command_id,
                     "createdBy": "user",
                     "creationSource": "web",
                     "sourceThreadId": spec.parent_thread_id,
@@ -526,7 +577,18 @@ impl Environment for LocalEnvironment {
                     "sideChat": true,
                     "title": title,
                     "createdAt": timestamp(),
-                }))?;
+                })) {
+                    if matches!(
+                        err,
+                        EnvironmentError::Unconfirmed(_) | EnvironmentError::Transport(_)
+                    ) {
+                        return Err(EnvironmentError::SideChatUnconfirmed {
+                            target_thread_id,
+                            reason: err.to_string(),
+                        });
+                    }
+                    return Err(err);
+                }
                 target_thread_id
             }
         };
@@ -535,7 +597,7 @@ impl Environment for LocalEnvironment {
         // caller retries delivery against the SAME target without deleting or double-forking.
         // Only on a retry (`is_retry`) with an authoritative missing/deleted/archived error do we
         // emit `SideChatTargetMissing` so `+ New` does not stay wedged forever.
-        let map_err = |err: EnvironmentError| {
+        let map_pre_dispatch_err = |err: EnvironmentError| {
             if is_retry && super::is_missing_thread_error(&err) {
                 EnvironmentError::SideChatTargetMissing {
                     target_thread_id: target_thread_id.clone(),
@@ -549,18 +611,32 @@ impl Environment for LocalEnvironment {
             }
         };
         if let Err(err) = self.set_runtime_mode(&target_thread_id, spec.runtime_mode) {
-            return Err(map_err(err));
+            return Err(map_pre_dispatch_err(err));
         }
         if let Err(err) = self.set_interaction_mode(&target_thread_id, spec.interaction_mode) {
-            return Err(map_err(err));
+            return Err(map_pre_dispatch_err(err));
         }
+        let dispatch_message_id = spec
+            .client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(command_id);
+        let dispatch_command_id = spec
+            .client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(derive_uuid_variant)
+            .unwrap_or_else(command_id);
         let mut dispatch = json!({
             "type": "message.dispatch",
-            "commandId": command_id(),
+            "commandId": dispatch_command_id,
             "createdBy": "user",
             "creationSource": "web",
             "threadId": target_thread_id,
-            "messageId": command_id(),
+            "messageId": dispatch_message_id,
             "text": spec.prompt,
             "attachments": [],
             "deliveryIntent": "auto",
@@ -578,7 +654,25 @@ impl Environment for LocalEnvironment {
             dispatch["modelSelection"] = selection;
         }
         if let Err(err) = self.command(dispatch) {
-            return Err(map_err(err));
+            if is_retry && super::is_missing_thread_error(&err) {
+                return Err(EnvironmentError::SideChatTargetMissing {
+                    target_thread_id,
+                    reason: err.to_string(),
+                });
+            }
+            if matches!(
+                err,
+                EnvironmentError::Unconfirmed(_) | EnvironmentError::Transport(_)
+            ) {
+                return Err(EnvironmentError::SideChatUnconfirmed {
+                    target_thread_id,
+                    reason: err.to_string(),
+                });
+            }
+            return Err(EnvironmentError::SideChatPending {
+                target_thread_id,
+                reason: err.to_string(),
+            });
         }
         Ok(target_thread_id)
     }

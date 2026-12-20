@@ -1,8 +1,122 @@
 //! ADR-0010 send dispatch classification and ID-based reconciliation helpers.
 
-use super::Core;
+use super::dispatch::refresh_shell_snapshot;
+use super::{Core, OutboundTarget};
 use crate::env::{EnvironmentError, correlate_sent_message, generate_client_message_id};
-use crate::protocol::{HubResponse, SendDispatchResult};
+use crate::protocol::{
+    CreateSideChatSpec, CreateThreadSpec, HubEvent, HubResponse, SendDispatchResult,
+};
+
+pub(super) fn dispatch_create_thread(
+    core: &mut Core,
+    spec: CreateThreadSpec,
+    outgoing: &mut Vec<(OutboundTarget, HubEvent)>,
+) -> HubResponse {
+    let env_id = spec.env_id.clone();
+    let res = core
+        .environments
+        .get_mut(&env_id)
+        .ok_or_else(|| EnvironmentError::Unavailable("Unknown environment".into()))
+        .and_then(|e| e.create_thread(&spec));
+    match res {
+        Ok(id) => {
+            refresh_shell_snapshot(core, &env_id, outgoing);
+            HubResponse::CreatedThread {
+                env_id,
+                thread_id: id,
+            }
+        }
+        Err(EnvironmentError::Unconfirmed(reason) | EnvironmentError::Transport(reason)) => {
+            refresh_shell_snapshot(core, &env_id, outgoing);
+            HubResponse::CreateUnconfirmed {
+                env_id,
+                target_thread_id: None,
+                reason,
+            }
+        }
+        Err(e) => HubResponse::Error(e.to_string()),
+    }
+}
+
+pub(super) fn dispatch_create_side_chat(
+    core: &mut Core,
+    spec: CreateSideChatSpec,
+    outgoing: &mut Vec<(OutboundTarget, HubEvent)>,
+) -> HubResponse {
+    let env_id = spec.env_id.clone();
+    let fallback_target = spec.target_thread_id.clone();
+    let res = core
+        .environments
+        .get_mut(&env_id)
+        .ok_or_else(|| EnvironmentError::Unavailable("Unknown environment".into()))
+        .and_then(|e| e.create_side_chat(&spec));
+    match res {
+        Ok(id) => {
+            refresh_shell_snapshot(core, &env_id, outgoing);
+            HubResponse::CreatedThread {
+                env_id,
+                thread_id: id,
+            }
+        }
+        Err(EnvironmentError::SideChatPending {
+            target_thread_id,
+            reason,
+        }) => {
+            refresh_shell_snapshot(core, &env_id, outgoing);
+            HubResponse::SideChatDeliveryFailed {
+                env_id,
+                target_thread_id,
+                reason,
+            }
+        }
+        Err(EnvironmentError::SideChatUnconfirmed {
+            target_thread_id,
+            reason,
+        }) => {
+            if let Some(cid) = spec
+                .client_message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Some(env) = core.environments.get_mut(&env_id)
+                && let Ok(snap) = env.fetch_thread(&target_thread_id)
+                && correlate_sent_message(&snap, cid)
+            {
+                refresh_shell_snapshot(core, &env_id, outgoing);
+                return HubResponse::CreatedThread {
+                    env_id,
+                    thread_id: target_thread_id,
+                };
+            }
+            refresh_shell_snapshot(core, &env_id, outgoing);
+            HubResponse::CreateUnconfirmed {
+                env_id,
+                target_thread_id: Some(target_thread_id),
+                reason,
+            }
+        }
+        Err(EnvironmentError::Unconfirmed(reason) | EnvironmentError::Transport(reason)) => {
+            refresh_shell_snapshot(core, &env_id, outgoing);
+            HubResponse::CreateUnconfirmed {
+                env_id,
+                target_thread_id: fallback_target,
+                reason,
+            }
+        }
+        Err(EnvironmentError::SideChatTargetMissing {
+            target_thread_id,
+            reason,
+        }) => {
+            refresh_shell_snapshot(core, &env_id, outgoing);
+            HubResponse::SideChatTargetMissing {
+                env_id,
+                target_thread_id,
+                reason,
+            }
+        }
+        Err(e) => HubResponse::Error(e.to_string()),
+    }
+}
 
 /// Dispatches a message (or queued follow-up) tagged with a stable `client_message_id`.
 ///

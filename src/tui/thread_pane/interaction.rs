@@ -282,8 +282,12 @@ impl ThreadPane {
             self.project_id.clone(),
         ) == prev_target;
         if is_edit_action && same_target && self.composer.draft_for_target() != prev_draft {
-            self.parent_draft_dirty = true;
-            self.schedule_draft_save();
+            if self.composer.draft_for_target().is_empty() && !prev_draft.is_empty() {
+                self.clear_composer_draft_guarded(false);
+            } else {
+                self.parent_draft_dirty = true;
+                self.schedule_draft_save();
+            }
         }
         Ok(())
     }

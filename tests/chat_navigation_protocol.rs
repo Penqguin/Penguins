@@ -186,6 +186,8 @@ fn native_t3_side_chat_protocol_uses_thread_fork_and_cleans_up_on_failure() {
         runtime_mode: RuntimeMode::ApprovalRequired,
         interaction_mode: InteractionMode::Plan,
         prompt: "Check why this happens".into(),
+        command_id: None,
+        client_message_id: None,
     };
     let created = env.create_side_chat(&spec).unwrap();
     assert!(!created.is_empty());
@@ -410,4 +412,136 @@ fn isolated_tmux_sidebar_hide_recover_and_preserve_manual_panes() {
         layout.window_sidebar_width(Some("=navtest:=thread-t-p")),
         Some(16)
     );
+}
+
+#[test]
+fn create_side_chat_preserves_caller_ids_and_classifies_unconfirmed_vs_rejected() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut socket = accept(stream).unwrap();
+
+        // 1. thread.fork interrupted -> SideChatUnconfirmed with derived target_thread_id.
+        let msg = socket.read().unwrap();
+        let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(frame["payload"]["type"], "thread.fork");
+        assert_eq!(
+            frame["payload"]["commandId"],
+            "00000000-0000-4000-8000-000000000001"
+        );
+        let fork_target = frame["payload"]["targetThreadId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(fork_target, "00000000-0000-4000-8000-000000000001");
+        socket
+            .send(Message::Text(
+                json!({
+                    "_tag": "Exit",
+                    "requestId": frame["id"],
+                    "exit": { "_tag": "Failure", "cause": [{ "_tag": "Interrupt" }] }
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+
+        // 2. Retry with returned target_thread_id skips thread.fork; interrupt message.dispatch -> SideChatUnconfirmed.
+        for i in 0..3 {
+            let msg = socket.read().unwrap();
+            let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            if i == 2 {
+                assert_eq!(frame["payload"]["type"], "message.dispatch");
+                assert_eq!(frame["payload"]["threadId"], fork_target);
+                let dispatch_cmd = frame["payload"]["commandId"].as_str().unwrap();
+                assert!(!dispatch_cmd.is_empty());
+                assert_ne!(dispatch_cmd, "00000000-0000-4000-8000-000000000001");
+                assert_ne!(dispatch_cmd, fork_target);
+                assert_eq!(
+                    frame["payload"]["messageId"],
+                    "00000000-0000-4000-8000-000000000002"
+                );
+                socket
+                    .send(Message::Text(
+                        json!({
+                            "_tag": "Exit",
+                            "requestId": frame["id"],
+                            "exit": { "_tag": "Failure", "cause": [{ "_tag": "Interrupt" }] }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .unwrap();
+            } else {
+                socket
+                    .send(Message::Text(
+                        json!({
+                            "_tag": "Exit",
+                            "requestId": frame["id"],
+                            "exit": { "_tag": "Success", "value": {} }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        // 3. Fresh fork definitively rejected -> Rejected (NOT SideChatUnconfirmed).
+        let msg = socket.read().unwrap();
+        let frame: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(frame["payload"]["type"], "thread.fork");
+        socket
+            .send(Message::Text(
+                json!({
+                    "_tag": "Exit",
+                    "requestId": frame["id"],
+                    "exit": { "_tag": "Failure", "cause": [{ "error": { "message": "forbidden" } }] }
+                })
+                .to_string()
+                .into(),
+            ))
+            .unwrap();
+    });
+
+    let mut env = LocalEnvironment::connect_to("local", "Local", origin, "tok").unwrap();
+    let mut spec = CreateSideChatSpec {
+        env_id: "local".into(),
+        parent_thread_id: "parent-1".into(),
+        project_id: "p1".into(),
+        title: None,
+        target_thread_id: None,
+        model: None,
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        prompt: "Check".into(),
+        command_id: Some("00000000-0000-4000-8000-000000000001".into()),
+        client_message_id: Some("00000000-0000-4000-8000-000000000002".into()),
+    };
+    let target = match env.create_side_chat(&spec).unwrap_err() {
+        EnvironmentError::SideChatUnconfirmed {
+            target_thread_id, ..
+        } => target_thread_id,
+        other => panic!("expected SideChatUnconfirmed, got {other:?}"),
+    };
+    assert_eq!(target, "00000000-0000-4000-8000-000000000002");
+
+    spec.target_thread_id = Some(target.clone());
+    match env.create_side_chat(&spec).unwrap_err() {
+        EnvironmentError::SideChatUnconfirmed {
+            target_thread_id, ..
+        } => assert_eq!(target_thread_id, target),
+        other => panic!("expected SideChatUnconfirmed on dispatch interrupt, got {other:?}"),
+    }
+
+    spec.target_thread_id = None;
+    spec.command_id = Some("00000000-0000-4000-8000-000000000009".into());
+    match env.create_side_chat(&spec).unwrap_err() {
+        EnvironmentError::Rejected(msg) => assert!(msg.contains("forbidden")),
+        other => panic!("expected Rejected on definitive fork failure, got {other:?}"),
+    }
+
+    server.join().unwrap();
 }

@@ -115,6 +115,11 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
         //    `thread.metadata.update`, `thread.delete`, and Effect Interrupt -> Unconfirmed.
         let launch = read_text_json(&mut socket);
         assert_eq!(launch["tag"], "orchestration.launchThread");
+        assert_eq!(launch["payload"]["commandId"], "cmd-launch-1");
+        assert_eq!(
+            launch["payload"]["initialMessage"]["messageId"],
+            "msg-launch-1"
+        );
         assert_eq!(launch["payload"]["workspaceStrategy"]["type"], "worktree");
         assert_eq!(launch["payload"]["workspaceStrategy"]["baseRef"], "main");
         assert!(launch["payload"]["initialMessage"]["attachments"].is_array());
@@ -231,6 +236,8 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             prompt: "Build it".into(),
+            command_id: Some("cmd-launch-1".into()),
+            client_message_id: Some("msg-launch-1".into()),
         })
         .unwrap();
     assert_eq!(tid, "t-new");
@@ -447,6 +454,8 @@ fn v0114_shell_pending_request_thread_queue_project_root_default_model_and_queue
             runtime_mode: RuntimeMode::FullAccess,
             interaction_mode: InteractionMode::Default,
             prompt: "Default composer launch".into(),
+            command_id: None,
+            client_message_id: None,
         })
         .unwrap();
     assert_eq!(created, "t-default-model");

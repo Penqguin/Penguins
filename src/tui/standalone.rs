@@ -8,7 +8,9 @@
 //! identical to Hub mode.
 
 use crate::config::Config;
-use crate::env::{EnvEvent, Environment, EnvironmentError, ThreadShellRecord};
+use crate::env::{
+    EnvEvent, Environment, EnvironmentError, ThreadShellRecord, correlate_sent_message,
+};
 use crate::protocol::{
     EnvironmentKind, HubClient, HubEvent, HubRequest, HubResponse, RequestDispatchResult,
     SendDispatchResult, SidebarAction, ThreadCommand, ThreadSnapshotData,
@@ -139,6 +141,16 @@ impl StandaloneHubClient {
                         thread_id,
                     })
                 }
+                Err(
+                    EnvironmentError::Unconfirmed(reason) | EnvironmentError::Transport(reason),
+                ) => {
+                    let _ = self.refresh_shell();
+                    Ok(HubResponse::CreateUnconfirmed {
+                        env_id: self.env.id().to_owned(),
+                        target_thread_id: None,
+                        reason,
+                    })
+                }
                 Err(err) => Ok(HubResponse::Error(err.to_string())),
             },
             ThreadCommand::CreateSideChat(spec) => match self.env.create_side_chat(&spec) {
@@ -157,6 +169,41 @@ impl StandaloneHubClient {
                     Ok(HubResponse::SideChatDeliveryFailed {
                         env_id: self.env.id().to_owned(),
                         target_thread_id,
+                        reason,
+                    })
+                }
+                Err(EnvironmentError::SideChatUnconfirmed {
+                    target_thread_id,
+                    reason,
+                }) => {
+                    if let Some(cid) = spec
+                        .client_message_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && let Ok(snap) = self.env.fetch_thread(&target_thread_id)
+                        && correlate_sent_message(&snap, cid)
+                    {
+                        let _ = self.refresh_shell();
+                        return Ok(HubResponse::CreatedThread {
+                            env_id: self.env.id().to_owned(),
+                            thread_id: target_thread_id,
+                        });
+                    }
+                    let _ = self.refresh_shell();
+                    Ok(HubResponse::CreateUnconfirmed {
+                        env_id: self.env.id().to_owned(),
+                        target_thread_id: Some(target_thread_id),
+                        reason,
+                    })
+                }
+                Err(
+                    EnvironmentError::Unconfirmed(reason) | EnvironmentError::Transport(reason),
+                ) => {
+                    let _ = self.refresh_shell();
+                    Ok(HubResponse::CreateUnconfirmed {
+                        env_id: self.env.id().to_owned(),
+                        target_thread_id: spec.target_thread_id,
                         reason,
                     })
                 }

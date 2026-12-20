@@ -6,7 +6,9 @@ use super::navigation::{
     record_pane_focus, resolve_client_window, route_switch_target, split_thread_in_tmux,
     target_chat_pane, toggle_window_sidebar, window_sidebar_state,
 };
-use super::reliability::{dispatch_send_message, reconcile_send};
+use super::reliability::{
+    dispatch_create_side_chat, dispatch_create_thread, dispatch_send_message, reconcile_send,
+};
 use super::{Core, OutboundTarget, SubscriberRole};
 use crate::env::{Environment, EnvironmentError};
 use crate::protocol::*;
@@ -278,7 +280,7 @@ fn with_env<T>(
         .and_then(|env| op(env.as_mut()).map_err(|e| e.to_string()))
 }
 
-fn refresh_shell_snapshot(
+pub(super) fn refresh_shell_snapshot(
     core: &mut Core,
     env_id: &str,
     outgoing: &mut Vec<(OutboundTarget, HubEvent)>,
@@ -695,59 +697,8 @@ fn handle_command(
     outgoing: &mut Vec<(OutboundTarget, HubEvent)>,
 ) -> HubResponse {
     match command {
-        ThreadCommand::CreateThread(spec) => {
-            let env_id = spec.env_id.clone();
-            match with_env(core, &env_id, |e| e.create_thread(&spec)) {
-                Ok(id) => {
-                    refresh_shell_snapshot(core, &env_id, outgoing);
-                    HubResponse::CreatedThread {
-                        env_id,
-                        thread_id: id,
-                    }
-                }
-                Err(e) => HubResponse::Error(e),
-            }
-        }
-        ThreadCommand::CreateSideChat(spec) => {
-            let env_id = spec.env_id.clone();
-            let res = core
-                .environments
-                .get_mut(&env_id)
-                .ok_or_else(|| EnvironmentError::Unavailable("Unknown environment".into()))
-                .and_then(|e| e.create_side_chat(&spec));
-            match res {
-                Ok(id) => {
-                    refresh_shell_snapshot(core, &env_id, outgoing);
-                    HubResponse::CreatedThread {
-                        env_id,
-                        thread_id: id,
-                    }
-                }
-                Err(EnvironmentError::SideChatPending {
-                    target_thread_id,
-                    reason,
-                }) => {
-                    refresh_shell_snapshot(core, &env_id, outgoing);
-                    HubResponse::SideChatDeliveryFailed {
-                        env_id,
-                        target_thread_id,
-                        reason,
-                    }
-                }
-                Err(EnvironmentError::SideChatTargetMissing {
-                    target_thread_id,
-                    reason,
-                }) => {
-                    refresh_shell_snapshot(core, &env_id, outgoing);
-                    HubResponse::SideChatTargetMissing {
-                        env_id,
-                        target_thread_id,
-                        reason,
-                    }
-                }
-                Err(e) => HubResponse::Error(e.to_string()),
-            }
-        }
+        ThreadCommand::CreateThread(spec) => dispatch_create_thread(core, spec, outgoing),
+        ThreadCommand::CreateSideChat(spec) => dispatch_create_side_chat(core, spec, outgoing),
         ThreadCommand::SendMessage {
             env_id,
             thread_id,

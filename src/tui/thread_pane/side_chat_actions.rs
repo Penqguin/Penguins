@@ -6,12 +6,12 @@ use crate::commands::Command;
 use crate::models::{default_selection, format_model_selection};
 use crate::one_line;
 use crate::protocol::{
-    CreateSideChatSpec, HubClient, HubRequest, HubResponse, RequestDispatchResult,
-    SendDispatchResult as SendOut, ThreadCommand,
+    HubClient, HubRequest, HubResponse, RequestDispatchResult, SendDispatchResult as SendOut,
+    ThreadCommand,
 };
 use crate::requests::Response;
-use crate::state::WorkspaceState;
-use crate::tui::composer::{ComposerAction, NewThreadOptions};
+use crate::state::{DeliveryCas, SideTargetCas, WorkspaceState};
+use crate::tui::composer::ComposerAction;
 use crate::tui::modals::{
     CommandPaletteModal, Modal, ModelPickerModal, PendingRequestCard, RequestCardOutcome,
     SkillPickerModal,
@@ -90,10 +90,31 @@ impl ThreadPane {
         );
         let new_draft_key = WorkspaceState::draft_new_side_key(&self.env_id, &parent_id);
         let target_key = (self.env_id.clone(), parent_id.clone());
-        if self.state.get_draft(&new_draft_key).is_empty() {
-            self.side_chat.pending_target_by_parent.remove(&target_key);
-            self.state
-                .set_pending_side_chat_target(&self.env_id, &parent_id, None);
+        let has_pending_delivery = self.has_pending_new_side_delivery(&parent_id);
+        if self.state.get_draft(&new_draft_key).is_empty() && !has_pending_delivery {
+            if let Some(observed_target) = self
+                .state
+                .get_pending_side_chat_target(&self.env_id, &parent_id)
+                .map(str::to_owned)
+            {
+                let delivery_key = self.new_side_delivery_key(&parent_id);
+                let env_id = self.env_id.clone();
+                let _ = self.run_delivery_cas(DeliveryCas {
+                    key: &delivery_key,
+                    expected: None,
+                    next: None,
+                    clear_draft_if_matches: None,
+                    expected_draft: Some((&new_draft_key, "")),
+                    restore_draft_if_empty: None,
+                    side_target: Some(SideTargetCas {
+                        env_id: &env_id,
+                        parent_thread_id: &parent_id,
+                        expected: Some(&observed_target),
+                        next: None,
+                    }),
+                });
+            }
+            self.sync_side_pending_target_from_state(&parent_id);
         } else if let Some(pending) = self
             .state
             .get_pending_side_chat_target(&self.env_id, &parent_id)
@@ -101,6 +122,18 @@ impl ThreadPane {
             self.side_chat
                 .pending_target_by_parent
                 .insert(target_key, pending.to_owned());
+        } else if let Some(pending_target) = self
+            .pending_create_delivery(&self.new_side_delivery_key(&parent_id))
+            .and_then(|r| r.target_thread_id)
+        {
+            self.side_chat
+                .pending_target_by_parent
+                .insert(target_key, pending_target);
+        } else {
+            self.side_chat.pending_target_by_parent.remove(&target_key);
+        }
+        if self.has_blocked_new_side_delivery(&parent_id) {
+            self.notify_unconfirmed_launch();
         }
         self.subscribe_side_chat(None, client)?;
         self.flush_workspace_state_toasted();
@@ -141,9 +174,23 @@ impl ThreadPane {
                         .get_pending_side_chat_target(&self.env_id, &parent_id)
                         == Some(sid.as_str());
                 if matches_pending {
-                    self.side_chat.pending_target_by_parent.remove(&target_key);
-                    self.state
-                        .set_pending_side_chat_target(&self.env_id, &parent_id, None);
+                    let delivery_key = self.new_side_delivery_key(&parent_id);
+                    let env_id = self.env_id.clone();
+                    let _ = self.run_delivery_cas(DeliveryCas {
+                        key: &delivery_key,
+                        expected: None,
+                        next: None,
+                        clear_draft_if_matches: None,
+                        expected_draft: None,
+                        restore_draft_if_empty: None,
+                        side_target: Some(SideTargetCas {
+                            env_id: &env_id,
+                            parent_thread_id: &parent_id,
+                            expected: Some(&sid),
+                            next: None,
+                        }),
+                    });
+                    self.sync_side_pending_target_from_state(&parent_id);
                 }
                 self.side_chat
                     .select_existing(&self.env_id, &parent_id, &sid, &self.state);
@@ -161,10 +208,37 @@ impl ThreadPane {
                     &self.state,
                 );
                 let new_draft_key = WorkspaceState::draft_new_side_key(&self.env_id, &parent_id);
-                if self.state.get_draft(&new_draft_key).is_empty() {
-                    self.side_chat.pending_target_by_parent.remove(&target_key);
-                    self.state
-                        .set_pending_side_chat_target(&self.env_id, &parent_id, None);
+                if self.state.get_draft(&new_draft_key).is_empty()
+                    && !self.has_pending_new_side_delivery(&parent_id)
+                {
+                    if let Some(observed_target) = self
+                        .state
+                        .get_pending_side_chat_target(&self.env_id, &parent_id)
+                        .map(str::to_owned)
+                    {
+                        let delivery_key = self.new_side_delivery_key(&parent_id);
+                        let env_id = self.env_id.clone();
+                        let _ = self.run_delivery_cas(DeliveryCas {
+                            key: &delivery_key,
+                            expected: None,
+                            next: None,
+                            clear_draft_if_matches: None,
+                            expected_draft: Some((&new_draft_key, "")),
+                            restore_draft_if_empty: None,
+                            side_target: Some(SideTargetCas {
+                                env_id: &env_id,
+                                parent_thread_id: &parent_id,
+                                expected: Some(&observed_target),
+                                next: None,
+                            }),
+                        });
+                    }
+                    self.sync_side_pending_target_from_state(&parent_id);
+                } else {
+                    self.sync_side_pending_target_from_state(&parent_id);
+                }
+                if self.has_blocked_new_side_delivery(&parent_id) {
+                    self.notify_unconfirmed_launch();
                 }
                 self.subscribe_side_chat(None, client)?;
             }
@@ -229,9 +303,22 @@ impl ThreadPane {
                 .get_pending_side_chat_target(&env_id, &parent_thread_id)
                 == Some(side_chat_id.as_str());
         if matches_pending {
-            self.side_chat.pending_target_by_parent.remove(&target_key);
-            self.state
-                .set_pending_side_chat_target(&env_id, &parent_thread_id, None);
+            let delivery_key = self.new_side_delivery_key(&parent_thread_id);
+            let _ = self.run_delivery_cas(DeliveryCas {
+                key: &delivery_key,
+                expected: None,
+                next: None,
+                clear_draft_if_matches: None,
+                expected_draft: None,
+                restore_draft_if_empty: None,
+                side_target: Some(SideTargetCas {
+                    env_id: &env_id,
+                    parent_thread_id: &parent_thread_id,
+                    expected: Some(&side_chat_id),
+                    next: None,
+                }),
+            });
+            self.sync_side_pending_target_from_state(&parent_thread_id);
         }
         self.side_chat
             .select_existing(&env_id, &parent_thread_id, &side_chat_id, &self.state);
@@ -541,8 +628,12 @@ impl ThreadPane {
             && same_side_target
             && self.side_chat.composer.draft_for_target() != prev_draft
         {
-            self.side_draft_dirty = true;
-            self.schedule_draft_save();
+            if self.side_chat.composer.draft_for_target().is_empty() && !prev_draft.is_empty() {
+                self.clear_composer_draft_guarded(true);
+            } else {
+                self.side_draft_dirty = true;
+                self.schedule_draft_save();
+            }
         } else if same_side_target && self.side_chat.composer.new_options != prev_opts {
             self.save_workspace_state();
         }
@@ -870,112 +961,6 @@ impl ThreadPane {
             self.set_toast(msg);
         } else {
             self.set_toast("Select a model first to cycle reasoning.");
-        }
-        Ok(())
-    }
-
-    fn create_side_chat_and_send(
-        &mut self,
-        prompt: String,
-        options: NewThreadOptions,
-        client: &mut dyn HubClient,
-    ) -> Result<(), String> {
-        let Some(parent_id) = self.thread_id.clone() else {
-            self.side_chat.composer.restore_last_draft(&prompt);
-            self.set_toast("Side chats require a saved parent Thread.");
-            return Ok(());
-        };
-        let project_id = self
-            .project_id
-            .clone()
-            .or_else(|| self.snapshot.as_ref().map(|s| s.meta.project_id.clone()))
-            .unwrap_or_default();
-        let target_key = (self.env_id.clone(), parent_id.clone());
-        let retry_target = self
-            .side_chat
-            .pending_target_by_parent
-            .get(&target_key)
-            .cloned()
-            .or_else(|| {
-                self.state
-                    .get_pending_side_chat_target(&self.env_id, &parent_id)
-                    .map(str::to_owned)
-            });
-        let spec = CreateSideChatSpec {
-            env_id: self.env_id.clone(),
-            parent_thread_id: parent_id.clone(),
-            project_id,
-            title: None,
-            target_thread_id: retry_target,
-            model: options.model,
-            runtime_mode: options.runtime_mode,
-            interaction_mode: options.interaction_mode,
-            prompt: prompt.clone(),
-        };
-        match client.request(HubRequest::ThreadCommand(ThreadCommand::CreateSideChat(
-            spec,
-        ))) {
-            Ok(HubResponse::CreatedThread { env_id, thread_id }) => {
-                self.side_chat.pending_target_by_parent.remove(&target_key);
-                self.state
-                    .set_pending_side_chat_target(&env_id, &parent_id, None);
-                self.side_chat
-                    .clear_new_draft(&env_id, &parent_id, &mut self.state);
-                self.side_draft_dirty = false;
-                self.refresh_sidebar_cache(client);
-                self.side_chat
-                    .select_existing(&env_id, &parent_id, &thread_id, &self.state);
-                self.subscribe_side_chat(Some(thread_id), client)?;
-                self.flush_workspace_state_toasted();
-            }
-            Ok(HubResponse::SideChatDeliveryFailed {
-                target_thread_id,
-                reason,
-                ..
-            }) => {
-                self.side_chat
-                    .pending_target_by_parent
-                    .insert(target_key, target_thread_id.clone());
-                self.state.set_pending_side_chat_target(
-                    &self.env_id,
-                    &parent_id,
-                    Some(&target_thread_id),
-                );
-                self.side_chat.new_mode = true;
-                self.side_chat.selected_id = None;
-                self.side_chat.composer.restore_last_draft(&prompt);
-                self.side_draft_dirty = true;
-                self.flush_workspace_state_toasted();
-                self.set_toast(format!(
-                    "Side chat forked; send failed (draft kept, Enter retries): {reason}"
-                ));
-            }
-            Ok(HubResponse::SideChatTargetMissing { reason, .. }) => {
-                self.side_chat.pending_target_by_parent.remove(&target_key);
-                self.state
-                    .set_pending_side_chat_target(&self.env_id, &parent_id, None);
-                self.side_chat.new_mode = true;
-                self.side_chat.selected_id = None;
-                self.side_chat.composer.restore_last_draft(&prompt);
-                self.side_draft_dirty = true;
-                self.flush_workspace_state_toasted();
-                self.set_toast(format!(
-                    "Pending Side chat no longer exists; cleared so Enter forks fresh (draft kept): {reason}"
-                ));
-            }
-            Ok(HubResponse::Error(err)) => {
-                self.side_chat.composer.restore_last_draft(&prompt);
-                self.side_draft_dirty = true;
-                self.flush_workspace_state_toasted();
-                self.set_toast(format!("Create Side chat failed (draft kept): {err}"));
-            }
-            Err(err) => {
-                self.side_chat.composer.restore_last_draft(&prompt);
-                self.side_draft_dirty = true;
-                self.flush_workspace_state_toasted();
-                self.set_toast(format!("Hub disconnected (draft kept): {err}"));
-            }
-            _ => {}
         }
         Ok(())
     }

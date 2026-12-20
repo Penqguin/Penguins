@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod actions;
+mod create_delivery;
 mod delivery;
 mod interaction;
 mod overlays;
@@ -114,6 +115,7 @@ pub struct ThreadPane {
     side_palette_active: bool,
     pending_requests: HashMap<String, PendingRequests>,
     saved_pending_responses: HashMap<(String, String), (String, Response)>,
+    pub(super) stale_retry_blocked: HashMap<String, String>,
     file_index: FileIndex,
     skill_index: SkillIndex,
     status_toast: Option<(String, Instant)>,
@@ -175,7 +177,7 @@ impl ThreadPane {
             let draft_key = WorkspaceState::draft_thread_key(&env_id, tid);
             let saved_draft = state.get_draft(&draft_key).to_owned();
             if !saved_draft.is_empty() {
-                composer.set_draft(&saved_draft);
+                composer.load_persisted_draft(&saved_draft);
             }
         } else {
             let mut opts = NewThreadOptions::default();
@@ -192,7 +194,7 @@ impl ThreadPane {
             let saved_draft = state.get_draft(&draft_key).to_owned();
             composer.enter_new_thread_mode(opts);
             if !saved_draft.is_empty() {
-                composer.set_draft(&saved_draft);
+                composer.load_persisted_draft(&saved_draft);
             }
         }
         let mut side_chat = SideChatState::new(config.side_chat_width);
@@ -240,6 +242,7 @@ impl ThreadPane {
             side_palette_active: false,
             pending_requests: HashMap::new(),
             saved_pending_responses: HashMap::new(),
+            stale_retry_blocked: HashMap::new(),
             file_index: FileIndex::new(cwd.clone()),
             skill_index: SkillIndex::new(cwd, None),
             status_toast: None,
@@ -630,6 +633,7 @@ impl ThreadPane {
 
         if let Some(options) = new_options {
             self.composer.enter_new_thread_mode(options);
+            self.notify_if_new_chat_blocked();
         } else {
             self.composer.exit_new_thread_mode();
         }

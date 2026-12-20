@@ -5,6 +5,11 @@ use crate::protocol::{HubClient, HubRequest};
 use crate::state::{LastWorkspaceView, ProjectDefaults, WorkspaceState};
 use std::time::{Duration, Instant};
 
+pub(super) struct DirtyComposerDrafts {
+    pub(super) parent: Option<(String, String)>,
+    pub(super) side: Option<(String, String)>,
+}
+
 impl ThreadPane {
     pub fn notify_tmux_focus(&mut self, client: &mut dyn HubClient, force: bool) {
         if !self.in_tmux {
@@ -45,37 +50,36 @@ impl ThreadPane {
                 interaction_mode: opts.interaction_mode,
             },
         );
-        if let Err(err) = self.state.save_default() {
+        if let Err(err) = self.save_default_updating_baselines() {
             self.set_toast(format!("Save defaults failed: {err}"));
         }
     }
 
     /// Clears any eagerly staged slash-command text for the outgoing parent target before routing,
-    /// while preserving any genuine saved draft (e.g. from history or queued edit).
+    /// while preserving any genuine saved draft (e.g. from history, queued edit, or another pane).
     pub(super) fn clear_staged_parent_draft_for_command(&mut self) {
-        let key = match self.thread_id.as_deref() {
-            Some(tid) => WorkspaceState::draft_thread_key(&self.env_id, tid),
-            None => WorkspaceState::draft_new_key(&self.env_id, self.project_id.as_deref()),
-        };
-        self.state.set_draft(key, &self.composer.draft_for_target());
+        let draft = self.composer.draft_for_target();
+        if draft.is_empty() {
+            self.clear_composer_draft_guarded(false);
+            return;
+        }
+        let key = self.current_parent_draft_key();
+        self.state.set_draft(key, &draft);
         self.parent_draft_dirty = false;
         self.flush_workspace_state_toasted();
     }
 
     /// Clears any eagerly staged slash-command text for the outgoing Side chat target before routing.
     pub(super) fn clear_staged_side_draft_for_command(&mut self) {
-        let Some(parent_id) = self.thread_id.as_deref() else {
+        let Some(key) = self.current_side_draft_key() else {
             return;
         };
-        let key = if self.side_chat.new_mode || self.side_chat.selected_id.is_none() {
-            WorkspaceState::draft_new_side_key(&self.env_id, parent_id)
-        } else if let Some(sid) = self.side_chat.selected_id.as_deref() {
-            WorkspaceState::draft_thread_key(&self.env_id, sid)
-        } else {
+        let draft = self.side_chat.composer.draft_for_target();
+        if draft.is_empty() {
+            self.clear_composer_draft_guarded(true);
             return;
-        };
-        self.state
-            .set_draft(key, &self.side_chat.composer.draft_for_target());
+        }
+        self.state.set_draft(key, &draft);
         self.side_draft_dirty = false;
         self.flush_workspace_state_toasted();
     }
@@ -136,12 +140,63 @@ impl ThreadPane {
         self.pending_save_flush_at = Some(Instant::now() + DRAFT_SAVE_DEBOUNCE);
     }
 
+    pub(super) fn current_parent_draft_key(&self) -> String {
+        match self.thread_id.as_deref() {
+            Some(tid) => WorkspaceState::draft_thread_key(&self.env_id, tid),
+            None => WorkspaceState::draft_new_key(&self.env_id, self.project_id.as_deref()),
+        }
+    }
+
+    pub(super) fn current_side_draft_key(&self) -> Option<String> {
+        let parent = self.thread_id.as_deref()?;
+        if self.side_chat.new_mode || self.side_chat.selected_id.is_none() {
+            Some(WorkspaceState::draft_new_side_key(&self.env_id, parent))
+        } else {
+            self.side_chat
+                .selected_id
+                .as_deref()
+                .map(|sid| WorkspaceState::draft_thread_key(&self.env_id, sid))
+        }
+    }
+
+    pub(super) fn snapshot_dirty_composer_drafts(&self) -> DirtyComposerDrafts {
+        let pk = self.current_parent_draft_key();
+        let parent = self
+            .state
+            .draft_is_dirty(&pk)
+            .then(|| (pk.clone(), self.state.get_draft(&pk).to_owned()));
+        let side = self
+            .current_side_draft_key()
+            .filter(|k| self.state.draft_is_dirty(k))
+            .map(|sk| {
+                let val = self.state.get_draft(&sk).to_owned();
+                (sk, val)
+            });
+        DirtyComposerDrafts { parent, side }
+    }
+
+    pub(super) fn advance_written_composer_baselines(&mut self, written: DirtyComposerDrafts) {
+        if let Some((_, val)) = written.parent {
+            self.composer.set_persisted_draft_baseline(&val);
+        }
+        if let Some((_, val)) = written.side {
+            self.side_chat.composer.set_persisted_draft_baseline(&val);
+        }
+    }
+
+    fn save_default_updating_baselines(&mut self) -> Result<(), String> {
+        let dirty = self.snapshot_dirty_composer_drafts();
+        self.state.save_default()?;
+        self.advance_written_composer_baselines(dirty);
+        Ok(())
+    }
+
     pub(super) fn flush_debounced_save_if_due(&mut self) {
         if let Some(deadline) = self.pending_save_flush_at
             && Instant::now() >= deadline
         {
             self.pending_save_flush_at = None;
-            if let Err(err) = self.state.save_default() {
+            if let Err(err) = self.save_default_updating_baselines() {
                 self.set_toast(format!("Save failed: {err}"));
             }
         }
@@ -150,7 +205,7 @@ impl ThreadPane {
     pub fn flush_workspace_state(&mut self) -> Result<(), String> {
         self.pending_save_flush_at = None;
         self.stage_workspace_state();
-        self.state.save_default()
+        self.save_default_updating_baselines()
     }
 
     pub(super) fn flush_workspace_state_toasted(&mut self) {

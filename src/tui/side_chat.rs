@@ -196,31 +196,34 @@ impl SideChatState {
         state: &mut WorkspaceState,
     ) -> bool {
         let mut cleared = false;
-        let mem_parents: Vec<(String, String)> = self
+        let mut parents: std::collections::BTreeSet<String> = self
             .pending_target_by_parent
             .iter()
             .filter(|((e, _), target)| e == env_id && target.as_str() == thread_id)
-            .map(|(k, _)| k.clone())
+            .map(|((_, p), _)| p.clone())
             .collect();
-        for (e, p) in mem_parents {
-            self.pending_target_by_parent
-                .remove(&(e.clone(), p.clone()));
-            state.set_pending_side_chat_target(&e, &p, None);
-            cleared = true;
-        }
         let prefix = format!("{env_id}::");
-        let state_parents: Vec<String> = state
-            .pending_side_chat_targets
-            .iter()
-            .filter_map(|(k, target)| {
-                (target == thread_id)
-                    .then(|| k.strip_prefix(&prefix).map(str::to_owned))
-                    .flatten()
-            })
-            .collect();
-        for p in state_parents {
-            state.set_pending_side_chat_target(env_id, &p, None);
-            cleared = true;
+        for (k, target) in &state.pending_side_chat_targets {
+            if target == thread_id
+                && let Some(p) = k.strip_prefix(&prefix)
+            {
+                parents.insert(p.to_owned());
+            }
+        }
+        for p in parents {
+            self.pending_target_by_parent
+                .remove(&(env_id.to_owned(), p.clone()));
+            if matches!(
+                state.cas_side_target(crate::state::SideTargetCas {
+                    env_id,
+                    parent_thread_id: &p,
+                    expected: Some(thread_id),
+                    next: None,
+                }),
+                Ok(true)
+            ) {
+                cleared = true;
+            }
         }
         cleared
     }

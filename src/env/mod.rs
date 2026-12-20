@@ -55,7 +55,10 @@ pub fn correlate_sent_message(snapshot: &ThreadSnapshotData, client_message_id: 
         return false;
     }
     snapshot.messages.iter().any(|msg| msg.id == expected)
-        || snapshot.queued_messages.iter().any(|msg| msg.id == expected)
+        || snapshot
+            .queued_messages
+            .iter()
+            .any(|msg| msg.id == expected)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +70,10 @@ pub enum EnvironmentError {
     Unsupported(String),
     Transport(String),
     SideChatPending {
+        target_thread_id: String,
+        reason: String,
+    },
+    SideChatUnconfirmed {
         target_thread_id: String,
         reason: String,
     },
@@ -105,6 +112,7 @@ impl fmt::Display for EnvironmentError {
             | Self::Unsupported(msg)
             | Self::Transport(msg)
             | Self::SideChatPending { reason: msg, .. }
+            | Self::SideChatUnconfirmed { reason: msg, .. }
             | Self::SideChatTargetMissing { reason: msg, .. } => f.write_str(msg),
         }
     }

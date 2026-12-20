@@ -581,3 +581,370 @@ fn hub_distinguishes_prewrite_rejected_unconfirmed_reconciles_by_id_and_blocks_s
     let _ = handle.join();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hub_classifies_create_thread_and_side_chat_outcomes_with_operation_ids() {
+    use penguins::protocol::{CreateSideChatSpec, WorkspaceTarget};
+
+    struct CreateEnv {
+        thread_mode: Arc<Mutex<&'static str>>,
+        side_mode: Arc<Mutex<&'static str>>,
+        seen_thread: Arc<Mutex<Vec<CreateThreadSpec>>>,
+        seen_side: Arc<Mutex<Vec<CreateSideChatSpec>>>,
+    }
+    impl Environment for CreateEnv {
+        fn id(&self) -> &str {
+            "local"
+        }
+        fn summary(&self) -> EnvironmentSummary {
+            EnvironmentSummary {
+                id: "local".into(),
+                label: "Local".into(),
+                kind: EnvironmentKind::Local,
+                connected: true,
+                ssh_host: None,
+            }
+        }
+        fn fetch_shell(&mut self) -> Result<ShellSnapshot, EnvironmentError> {
+            Ok(ShellSnapshot::default())
+        }
+        fn fetch_thread(&mut self, tid: &str) -> Result<ThreadSnapshotData, EnvironmentError> {
+            if tid == "fork-reconciled" {
+                return Ok(ThreadSnapshotData {
+                    meta: ThreadMeta {
+                        env_id: "local".into(),
+                        thread_id: tid.into(),
+                        project_id: "p1".into(),
+                        title: "Reconciled Side".into(),
+                        status: "idle".into(),
+                        active_run_id: None,
+                        parent_thread_id: Some("parent-1".into()),
+                        lineage: ThreadLineage::default(),
+                        worktree_path: None,
+                        branch: Some("main".into()),
+                        model: None,
+                        runtime_mode: RuntimeMode::FullAccess,
+                        interaction_mode: InteractionMode::Default,
+                        settled: false,
+                        updated_at: None,
+                    },
+                    project_root: "/tmp/p1".into(),
+                    messages: vec![TranscriptMessage {
+                        id: "msg-s1".into(),
+                        role: "user".into(),
+                        text: "side hi".into(),
+                        streaming: false,
+                        run_id: None,
+                    }],
+                    activity: Vec::new(),
+                    pending_requests: Vec::new(),
+                    queued_messages: Vec::new(),
+                    context_usage: None,
+                    attention: ThreadAttention::default(),
+                });
+            }
+            Err(EnvironmentError::Unavailable("stub".into()))
+        }
+        fn pending_requests_snapshot(
+            &mut self,
+            _: &str,
+        ) -> Result<RequestSnapshot, EnvironmentError> {
+            Ok(RequestSnapshot::default())
+        }
+        fn list_models(&mut self) -> Result<Vec<ModelCatalogEntry>, EnvironmentError> {
+            Ok(Vec::new())
+        }
+        fn list_skills(
+            &mut self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Vec<Skill>, EnvironmentError> {
+            Ok(Vec::new())
+        }
+        fn list_branches(&mut self, _: &str) -> Result<Vec<BranchInfo>, EnvironmentError> {
+            Ok(Vec::new())
+        }
+        fn add_project(&mut self, _: &str) -> Result<ProjectRecord, EnvironmentError> {
+            Err(EnvironmentError::Unsupported("stub".into()))
+        }
+        fn create_thread(&mut self, spec: &CreateThreadSpec) -> Result<String, EnvironmentError> {
+            self.seen_thread.lock().unwrap().push(spec.clone());
+            match *self.thread_mode.lock().unwrap() {
+                "unconfirmed" => Err(EnvironmentError::Unconfirmed("drop".into())),
+                "reject" => Err(EnvironmentError::Rejected("invalid model".into())),
+                _ => Ok("t-new".into()),
+            }
+        }
+        fn create_side_chat(
+            &mut self,
+            spec: &CreateSideChatSpec,
+        ) -> Result<String, EnvironmentError> {
+            self.seen_side.lock().unwrap().push(spec.clone());
+            match *self.side_mode.lock().unwrap() {
+                "unconfirmed" => Err(EnvironmentError::SideChatUnconfirmed {
+                    target_thread_id: "fork-u".into(),
+                    reason: "drop".into(),
+                }),
+                "reconciled" => Err(EnvironmentError::SideChatUnconfirmed {
+                    target_thread_id: "fork-reconciled".into(),
+                    reason: "ack lost".into(),
+                }),
+                "pending" => Err(EnvironmentError::SideChatPending {
+                    target_thread_id: "fork-p".into(),
+                    reason: "rate limit".into(),
+                }),
+                "reject" => Err(EnvironmentError::Rejected("forbidden".into())),
+                _ => Ok("side-new".into()),
+            }
+        }
+        fn send_message(
+            &mut self,
+            thread_id: &str,
+            _: &str,
+        ) -> Result<SendResult, EnvironmentError> {
+            Ok(SendResult {
+                thread_id: thread_id.into(),
+                run_id: None,
+                queued: false,
+            })
+        }
+        fn interrupt_turn(&mut self, _: &str, _: &str, _: bool) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn respond_request(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: RequestResponse,
+        ) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn set_model(
+            &mut self,
+            _: &str,
+            _: &penguins::protocol::ModelSelection,
+        ) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn set_runtime_mode(&mut self, _: &str, _: RuntimeMode) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn set_interaction_mode(
+            &mut self,
+            _: &str,
+            _: InteractionMode,
+        ) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn rename_thread(&mut self, _: &str, _: &str) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn archive_thread(&mut self, _: &str) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn delete_thread(&mut self, _: &str, _: bool) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn edit_queued_message(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn cancel_queued_message(&mut self, _: &str, _: &str) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn resume_held_queue(&mut self, _: &str) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn subscribe_thread(&mut self, _: &str) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn unsubscribe_thread(&mut self, _: &str) -> Result<(), EnvironmentError> {
+            Ok(())
+        }
+        fn poll_events(&mut self, _: Duration) -> Result<Vec<EnvEvent>, EnvironmentError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "pg-c-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("hub.sock");
+
+    let thread_mode = Arc::new(Mutex::new("unconfirmed"));
+    let side_mode = Arc::new(Mutex::new("unconfirmed"));
+    let seen_thread = Arc::new(Mutex::new(Vec::new()));
+    let seen_side = Arc::new(Mutex::new(Vec::new()));
+    let env = CreateEnv {
+        thread_mode: thread_mode.clone(),
+        side_mode: side_mode.clone(),
+        seen_thread: seen_thread.clone(),
+        seen_side: seen_side.clone(),
+    };
+    let server =
+        Arc::new(HubServer::new(socket.clone(), vec![Box::new(env)]).with_state_path(None));
+    let bg = server.clone();
+    let handle = thread::spawn(move || bg.run());
+    thread::sleep(Duration::from_millis(80));
+    let mut client = UnixSocketHubClient::connect(&socket).unwrap();
+
+    let tspec = CreateThreadSpec {
+        env_id: "local".into(),
+        project_id: "p1".into(),
+        project_root: "/tmp/p1".into(),
+        branch: None,
+        workspace: WorkspaceTarget::CurrentCheckout,
+        model: None,
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        prompt: "hi".into(),
+        command_id: Some("cmd-t1".into()),
+        client_message_id: Some("msg-t1".into()),
+    };
+    let r = client
+        .request(HubRequest::ThreadCommand(ThreadCommand::CreateThread(
+            tspec.clone(),
+        )))
+        .unwrap();
+    assert!(matches!(
+        r,
+        HubResponse::CreateUnconfirmed {
+            target_thread_id: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        seen_thread.lock().unwrap()[0].command_id.as_deref(),
+        Some("cmd-t1")
+    );
+    assert_eq!(
+        seen_thread.lock().unwrap()[0].client_message_id.as_deref(),
+        Some("msg-t1")
+    );
+
+    *thread_mode.lock().unwrap() = "reject";
+    let r = client
+        .request(HubRequest::ThreadCommand(ThreadCommand::CreateThread(
+            tspec,
+        )))
+        .unwrap();
+    assert!(matches!(r, HubResponse::Error(msg) if msg.contains("invalid model")));
+
+    let sspec = CreateSideChatSpec {
+        env_id: "local".into(),
+        parent_thread_id: "parent-1".into(),
+        project_id: "p1".into(),
+        title: None,
+        target_thread_id: None,
+        model: None,
+        runtime_mode: RuntimeMode::FullAccess,
+        interaction_mode: InteractionMode::Default,
+        prompt: "side hi".into(),
+        command_id: Some("cmd-s1".into()),
+        client_message_id: Some("msg-s1".into()),
+    };
+    let r = client
+        .request(HubRequest::ThreadCommand(ThreadCommand::CreateSideChat(
+            sspec.clone(),
+        )))
+        .unwrap();
+    assert!(matches!(
+        r,
+        HubResponse::CreateUnconfirmed {
+            target_thread_id: Some(ref tid),
+            ..
+        } if tid == "fork-u"
+    ));
+    assert_eq!(
+        seen_side.lock().unwrap()[0].command_id.as_deref(),
+        Some("cmd-s1")
+    );
+    assert_eq!(
+        seen_side.lock().unwrap()[0].client_message_id.as_deref(),
+        Some("msg-s1")
+    );
+
+    *side_mode.lock().unwrap() = "reconciled";
+    let r = client
+        .request(HubRequest::ThreadCommand(ThreadCommand::CreateSideChat(
+            sspec.clone(),
+        )))
+        .unwrap();
+    assert!(matches!(
+        r,
+        HubResponse::CreatedThread {
+            thread_id,
+            ..
+        } if thread_id == "fork-reconciled"
+    ));
+
+    *side_mode.lock().unwrap() = "pending";
+    let r = client
+        .request(HubRequest::ThreadCommand(ThreadCommand::CreateSideChat(
+            sspec.clone(),
+        )))
+        .unwrap();
+    assert!(matches!(
+        r,
+        HubResponse::SideChatDeliveryFailed {
+            target_thread_id,
+            ..
+        } if target_thread_id == "fork-p"
+    ));
+
+    *side_mode.lock().unwrap() = "reject";
+    let r = client
+        .request(HubRequest::ThreadCommand(ThreadCommand::CreateSideChat(
+            sspec,
+        )))
+        .unwrap();
+    assert!(matches!(r, HubResponse::Error(msg) if msg.contains("forbidden")));
+
+    let _ = client.request(HubRequest::Shutdown);
+    let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn create_thread_model_discovery_drop_is_classified_unavailable() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = thread::spawn(move || {
+        let mut socket = accept_ws(&listener);
+        let req = read_frame(&mut socket);
+        assert_eq!(req["tag"], "server.getConfig");
+        let _ = socket.close(None);
+    });
+    let mut env = LocalEnvironment::connect_to("local", "Local", &origin, "token").unwrap();
+    let err = env
+        .create_thread(&CreateThreadSpec {
+            env_id: "local".into(),
+            project_id: "p1".into(),
+            project_root: "/tmp/p1".into(),
+            branch: None,
+            workspace: penguins::protocol::WorkspaceTarget::CurrentCheckout,
+            model: None,
+            runtime_mode: RuntimeMode::FullAccess,
+            interaction_mode: InteractionMode::Default,
+            prompt: "hello".into(),
+            command_id: Some("cmd-m1".into()),
+            client_message_id: Some("msg-m1".into()),
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, EnvironmentError::Unavailable(_)),
+        "pre-launch model catalog drop must be Unavailable, got {err:?}"
+    );
+    server.join().unwrap();
+}

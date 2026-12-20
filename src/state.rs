@@ -119,6 +119,29 @@ impl DirtyKeys {
     }
 }
 
+/// Compare-and-swap expectation for `pending_side_chat_targets` executed atomically under the
+/// workspace state file lock.
+#[derive(Clone, Copy, Debug)]
+pub struct SideTargetCas<'a> {
+    pub env_id: &'a str,
+    pub parent_thread_id: &'a str,
+    pub expected: Option<&'a str>,
+    pub next: Option<&'a str>,
+}
+
+/// Atomic compare-and-swap operation on a delivery key, optional Side chat target, and drafts.
+#[derive(Clone, Copy, Debug)]
+pub struct DeliveryCas<'a> {
+    pub key: &'a str,
+    pub expected: Option<&'a str>,
+    pub next: Option<&'a str>,
+    /// Clears `key` only when the on-disk draft matches either `submitted` or `baseline`.
+    pub clear_draft_if_matches: Option<(&'a str, &'a str, &'a str)>,
+    pub expected_draft: Option<(&'a str, &'a str)>,
+    pub restore_draft_if_empty: Option<(&'a str, &'a str)>,
+    pub side_target: Option<SideTargetCas<'a>>,
+}
+
 /// Root persisted workspace state structure.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -213,13 +236,7 @@ impl WorkspaceState {
         };
         let mut disk = with_state_lock(&path, read_existing_or_default)?;
         apply_delta(&mut disk, self, &self.dirty);
-        self.project_defaults = disk.project_defaults;
-        self.thread_prefs = disk.thread_prefs;
-        self.window_sidebar_visible = disk.window_sidebar_visible;
-        self.window_sidebar_width = disk.window_sidebar_width;
-        self.drafts = disk.drafts;
-        self.pending_side_chat_targets = disk.pending_side_chat_targets;
-        self.last_workspace_by_scope = disk.last_workspace_by_scope;
+        self.sync_from_merged(disk);
         Ok(())
     }
 
@@ -228,10 +245,229 @@ impl WorkspaceState {
         !self.dirty.is_empty()
     }
 
+    pub fn draft_is_dirty(&self, key: &str) -> bool {
+        self.dirty.drafts.contains(key)
+    }
+
+    /// Atomically compares and updates or clears a delivery key (and optional Side chat target)
+    /// under the state file lock.
+    pub fn cas_delivery_key(&mut self, op: DeliveryCas<'_>) -> Result<bool, String> {
+        let side_key = op
+            .side_target
+            .map(|st| Self::thread_key(st.env_id, st.parent_thread_id));
+        let Some(path) = self.path.clone() else {
+            let current = self
+                .drafts
+                .get(op.key)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            if !self.dirty.drafts.contains(op.key) && current != op.expected {
+                return Ok(false);
+            }
+            if let Some(st) = op.side_target
+                && self.get_pending_side_chat_target(st.env_id, st.parent_thread_id) != st.expected
+            {
+                return Ok(false);
+            }
+            if let Some((dk, expected_val)) = op.expected_draft
+                && !self.dirty.drafts.contains(dk)
+                && self.get_draft(dk) != expected_val
+            {
+                return Ok(false);
+            }
+            match op.next {
+                Some(v) => self.set_draft(op.key.to_owned(), v),
+                None => self.clear_draft(op.key.to_owned()),
+            }
+            if let Some(st) = op.side_target {
+                self.set_pending_side_chat_target(st.env_id, st.parent_thread_id, st.next);
+            }
+            if let Some((dk, submitted, baseline)) = op.clear_draft_if_matches {
+                let cur = self.get_draft(dk);
+                if cur == submitted || cur == baseline {
+                    self.clear_draft(dk.to_owned());
+                }
+            }
+            if let Some((draft_key, draft_val)) = op.restore_draft_if_empty {
+                let checked = op.expected_draft.is_some_and(|(ek, _)| ek == draft_key);
+                if checked || self.get_draft(draft_key).is_empty() {
+                    self.set_draft(draft_key.to_owned(), draft_val);
+                }
+            }
+            self.dirty = Default::default();
+            return Ok(true);
+        };
+        let mut delta = std::mem::take(&mut self.dirty);
+        delta.drafts.remove(op.key);
+        if let Some((dk, _, _)) = op.clear_draft_if_matches {
+            delta.drafts.remove(dk);
+        }
+        if let Some((draft_key, _)) = op.restore_draft_if_empty {
+            delta.drafts.remove(draft_key);
+        }
+        if let Some(ref sk) = side_key {
+            delta.pending_side_chat_targets.remove(sk);
+        }
+        let result = with_state_lock(&path, |locked_path| {
+            let mut merged = read_existing_or_default(locked_path)?;
+            let disk_val = merged
+                .drafts
+                .get(op.key)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty());
+            if disk_val != op.expected {
+                return Ok((false, merged));
+            }
+            if let Some(st) = op.side_target
+                && merged.get_pending_side_chat_target(st.env_id, st.parent_thread_id)
+                    != st.expected
+            {
+                return Ok((false, merged));
+            }
+            if let Some((dk, expected_val)) = op.expected_draft
+                && merged.get_draft(dk) != expected_val
+            {
+                return Ok((false, merged));
+            }
+            apply_delta(&mut merged, self, &delta);
+            match op.next {
+                Some(v) => {
+                    merged.drafts.insert(op.key.to_owned(), v.to_owned());
+                }
+                None => {
+                    merged.drafts.remove(op.key);
+                }
+            }
+            if let Some(st) = op.side_target {
+                let sk = Self::thread_key(st.env_id, st.parent_thread_id);
+                match st.next.filter(|s| !s.trim().is_empty()) {
+                    Some(v) => {
+                        merged.pending_side_chat_targets.insert(sk, v.to_owned());
+                    }
+                    None => {
+                        merged.pending_side_chat_targets.remove(&sk);
+                    }
+                }
+            }
+            if let Some((dk, submitted, baseline)) = op.clear_draft_if_matches {
+                let cur = merged.get_draft(dk);
+                if cur == submitted || cur == baseline {
+                    merged.drafts.remove(dk);
+                }
+            }
+            if let Some((draft_key, draft_val)) = op.restore_draft_if_empty {
+                let checked = op.expected_draft.is_some_and(|(ek, _)| ek == draft_key);
+                if checked || merged.get_draft(draft_key).is_empty() {
+                    merged
+                        .drafts
+                        .insert(draft_key.to_owned(), draft_val.to_owned());
+                }
+            }
+            write_private_atomic(locked_path, &merged)?;
+            Ok((true, merged))
+        });
+        match result {
+            Ok((true, merged)) => {
+                self.sync_from_merged(merged);
+                Ok(true)
+            }
+            Ok((false, disk)) => {
+                merge_dirty(&mut self.dirty, delta);
+                for key in std::iter::once(op.key).chain(
+                    op.expected_draft
+                        .map(|(dk, _)| dk)
+                        .filter(|dk| !self.dirty.drafts.contains(*dk)),
+                ) {
+                    if let Some(v) = disk.drafts.get(key) {
+                        self.drafts.insert(key.to_owned(), v.clone());
+                    } else {
+                        self.drafts.remove(key);
+                    }
+                }
+                self.refresh_side_targets_from(&disk);
+                Ok(false)
+            }
+            Err(err) => {
+                merge_dirty(&mut self.dirty, delta);
+                Err(err)
+            }
+        }
+    }
+
+    /// Atomically compares and updates a single `pending_side_chat_targets` entry under the lock.
+    pub fn cas_side_target(&mut self, st: SideTargetCas<'_>) -> Result<bool, String> {
+        let sk = Self::thread_key(st.env_id, st.parent_thread_id);
+        let Some(path) = self.path.clone() else {
+            if self.get_pending_side_chat_target(st.env_id, st.parent_thread_id) != st.expected {
+                return Ok(false);
+            }
+            self.set_pending_side_chat_target(st.env_id, st.parent_thread_id, st.next);
+            return Ok(true);
+        };
+        let mut delta = std::mem::take(&mut self.dirty);
+        delta.pending_side_chat_targets.remove(&sk);
+        let result = with_state_lock(&path, |locked_path| {
+            let mut merged = read_existing_or_default(locked_path)?;
+            if merged.get_pending_side_chat_target(st.env_id, st.parent_thread_id) != st.expected {
+                return Ok((false, merged));
+            }
+            apply_delta(&mut merged, self, &delta);
+            match st.next.filter(|s| !s.trim().is_empty()) {
+                Some(v) => {
+                    merged
+                        .pending_side_chat_targets
+                        .insert(sk.clone(), v.to_owned());
+                }
+                None => {
+                    merged.pending_side_chat_targets.remove(&sk);
+                }
+            }
+            write_private_atomic(locked_path, &merged)?;
+            Ok((true, merged))
+        });
+        match result {
+            Ok((true, merged)) => {
+                self.sync_from_merged(merged);
+                Ok(true)
+            }
+            Ok((false, disk)) => {
+                merge_dirty(&mut self.dirty, delta);
+                self.refresh_side_targets_from(&disk);
+                Ok(false)
+            }
+            Err(err) => {
+                merge_dirty(&mut self.dirty, delta);
+                Err(err)
+            }
+        }
+    }
+
+    fn sync_from_merged(&mut self, merged: Self) {
+        self.project_defaults = merged.project_defaults;
+        self.thread_prefs = merged.thread_prefs;
+        self.window_sidebar_visible = merged.window_sidebar_visible;
+        self.window_sidebar_width = merged.window_sidebar_width;
+        self.drafts = merged.drafts;
+        self.pending_side_chat_targets = merged.pending_side_chat_targets;
+        self.last_workspace_by_scope = merged.last_workspace_by_scope;
+    }
+
+    fn refresh_side_targets_from(&mut self, disk: &Self) {
+        self.pending_side_chat_targets.retain(|k, _| {
+            self.dirty.pending_side_chat_targets.contains(k)
+                || disk.pending_side_chat_targets.contains_key(k)
+        });
+        for (k, v) in &disk.pending_side_chat_targets {
+            if !self.dirty.pending_side_chat_targets.contains(k) {
+                self.pending_side_chat_targets.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
     /// Merges dirty keys into the default state file under an exclusive advisory lock.
-    /// No-op for in-memory instances created via `WorkspaceState::default()` / `in_memory()`.
     pub fn save_default(&mut self) -> Result<(), String> {
         let Some(path) = self.path.clone() else {
+            self.dirty = Default::default();
             return Ok(());
         };
         self.save_to_path(&path)
@@ -253,13 +489,7 @@ impl WorkspaceState {
         match result {
             Ok(merged) => {
                 // Keep untouched keys fresh from disk while preserving our path binding.
-                self.project_defaults = merged.project_defaults;
-                self.thread_prefs = merged.thread_prefs;
-                self.window_sidebar_visible = merged.window_sidebar_visible;
-                self.window_sidebar_width = merged.window_sidebar_width;
-                self.drafts = merged.drafts;
-                self.pending_side_chat_targets = merged.pending_side_chat_targets;
-                self.last_workspace_by_scope = merged.last_workspace_by_scope;
+                self.sync_from_merged(merged);
                 self.path = Some(path.to_path_buf());
                 Ok(())
             }

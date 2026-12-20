@@ -116,6 +116,7 @@ pub struct ComposerState {
     queue_hitboxes: Vec<QueueChipHitbox>,
     editor_area: Rect,
     last_submitted_raw: Option<String>,
+    persisted_draft_baseline: String,
 }
 
 impl Default for ComposerState {
@@ -142,6 +143,7 @@ impl ComposerState {
             queue_hitboxes: Vec::new(),
             editor_area: Rect::default(),
             last_submitted_raw: None,
+            persisted_draft_baseline: String::new(),
         }
     }
 }

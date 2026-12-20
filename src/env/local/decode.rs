@@ -30,6 +30,31 @@ pub(super) fn command_id() -> String {
     )
 }
 
+/// Deterministically derives a distinct UUIDv4-shaped ID from `base` so a single caller-provided
+/// operation ID maps cleanly to distinct `commandId` and `targetThreadId` values across retries.
+pub(super) fn derive_uuid_variant(base: &str) -> String {
+    let trimmed = base.trim();
+    if let Some(last) = trimmed.as_bytes().last().copied() {
+        let flipped = match last {
+            b'0'..=b'8' => last + 1,
+            b'9' => b'a',
+            b'a'..=b'e' => last + 1,
+            b'f' => b'0',
+            b'A'..=b'E' => last + 1,
+            b'F' => b'0',
+            _ => return format!("{trimmed}-derived"),
+        };
+        let mut bytes = trimmed.as_bytes().to_vec();
+        if let Some(slot) = bytes.last_mut() {
+            *slot = flipped;
+        }
+        if let Ok(out) = String::from_utf8(bytes) {
+            return out;
+        }
+    }
+    command_id()
+}
+
 pub(super) fn timestamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

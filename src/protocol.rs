@@ -208,6 +208,10 @@ pub struct CreateThreadSpec {
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
     pub prompt: String,
+    #[serde(default)]
+    pub command_id: Option<String>,
+    #[serde(default)]
+    pub client_message_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,6 +227,10 @@ pub struct CreateSideChatSpec {
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: InteractionMode,
     pub prompt: String,
+    #[serde(default)]
+    pub command_id: Option<String>,
+    #[serde(default)]
+    pub client_message_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -763,6 +771,14 @@ pub enum HubResponse {
     SideChatTargetMissing {
         env_id: String,
         target_thread_id: String,
+        reason: String,
+    },
+    /// First-send (`CreateThread` / `CreateSideChat`) failed with an uncertain transport or
+    /// RPC outcome; callers must block blind retries and require explicit duplicate-risk review.
+    CreateUnconfirmed {
+        env_id: String,
+        #[serde(default)]
+        target_thread_id: Option<String>,
         reason: String,
     },
     Models(Vec<ModelCatalogEntry>),

@@ -249,13 +249,26 @@ impl PromptHistory {
 }
 
 impl ComposerState {
+    /// Returns the raw editor text to restore for a submitted prompt (preserving escaped
+    /// prefixes like `//new` both in-session and across restarts).
+    pub fn restorable_draft_text(&self, fallback: &str) -> String {
+        self.last_submitted_raw.clone().unwrap_or_else(|| {
+            let trimmed = fallback.trim_start();
+            if trimmed.starts_with('/') {
+                let leading = &fallback[..fallback.len() - trimmed.len()];
+                format!("{leading}/{trimmed}")
+            } else {
+                fallback.to_owned()
+            }
+        })
+    }
+
     /// Restores the exact raw editor text from the most recent prompt submission (preserving
-    /// escaped prefixes like `//new`) or falls back to `fallback` if unavailable.
+    /// escaped prefixes like `//new`) or falls back to `fallback` (re-escaping leading `/`
+    /// across restarts so literal prompts do not execute as slash commands).
     pub fn restore_last_draft(&mut self, fallback: &str) {
-        let raw = self
-            .last_submitted_raw
-            .take()
-            .unwrap_or_else(|| fallback.to_owned());
+        let raw = self.restorable_draft_text(fallback);
+        self.last_submitted_raw = None;
         self.composer.set_text(&raw);
     }
 
@@ -270,6 +283,19 @@ impl ComposerState {
         self.popup_dismissed = false;
     }
 
+    pub(in crate::tui) fn load_persisted_draft(&mut self, draft: &str) {
+        self.set_draft(draft);
+        self.persisted_draft_baseline = draft.to_owned();
+    }
+
+    pub fn persisted_draft_baseline(&self) -> &str {
+        &self.persisted_draft_baseline
+    }
+
+    pub fn set_persisted_draft_baseline(&mut self, val: &str) {
+        self.persisted_draft_baseline = val.to_owned();
+    }
+
     pub(in crate::tui) fn draft_for_target(&self) -> String {
         self.history
             .saved_draft
@@ -280,7 +306,7 @@ impl ComposerState {
     }
 
     pub(in crate::tui) fn reset_for_target(&mut self, draft: &str) {
-        self.set_draft(draft);
+        self.load_persisted_draft(draft);
         self.focus = ComposerFocus::Input;
         self.editing_queued_id = None;
         self.saved_draft_during_queue_edit = None;
