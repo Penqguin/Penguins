@@ -804,7 +804,11 @@ impl ThreadPane {
                 Ok(())
             }
             Command::Activity => {
-                self.handle_side_composer_action(ComposerAction::OpenActivity, client)
+                if argument.trim().is_empty() {
+                    self.handle_side_composer_action(ComposerAction::OpenActivity, client)
+                } else {
+                    self.open_tree_with_filter(&argument, client)
+                }
             }
             Command::Refresh => {
                 let _ = self.refresh(client);

@@ -246,7 +246,13 @@ impl ThreadPane {
                 let skills = self.skill_index.all().to_vec();
                 self.modal = Some(Modal::SkillPicker(SkillPickerModal::new(skills)));
             }
-            Command::Activity => self.open_activity_split(client)?,
+            Command::Activity => {
+                if argument.trim().is_empty() {
+                    self.open_activity_split(client)?;
+                } else {
+                    self.open_tree_with_filter(&argument, client)?;
+                }
+            }
             Command::Requests => self.reopen_pending_request(),
             Command::Refresh => {
                 let _ = self.refresh(client);

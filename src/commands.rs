@@ -123,8 +123,8 @@ const DEFINITIONS: &[Definition] = &[
         command: Command::Activity,
         name: "/activity",
         aliases: &[],
-        argument: ArgSpec::None,
-        help: "Open the full tool & command activity inspector",
+        argument: ArgSpec::Optional("[filters]"),
+        help: "Open activity split, or filter cross-project activity in /tree",
     },
     Definition {
         command: Command::Requests,
@@ -198,7 +198,10 @@ impl Intent<'_> {
     pub fn available(&self, project_open: bool) -> bool {
         match self {
             Self::Prompt(text) => project_open || text.trim().is_empty(),
-            Self::Command(definition, _) => definition.command.available(project_open),
+            Self::Command(definition, argument) => {
+                definition.command.available(project_open)
+                    || (definition.command == Command::Activity && !argument.is_empty())
+            }
             Self::Unknown => project_open,
         }
     }

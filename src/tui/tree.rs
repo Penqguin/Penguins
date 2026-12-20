@@ -62,6 +62,7 @@ enum TreeRow {
         depth: usize,
         has_children: bool,
         expanded: bool,
+        direct_match: bool,
     },
 }
 
@@ -100,6 +101,14 @@ pub struct TreeModal {
 
 impl TreeModal {
     pub fn new(projects: Vec<SidebarProjectNode>, focused_thread_id: Option<&str>) -> Self {
+        Self::with_filter(projects, focused_thread_id, "")
+    }
+
+    pub fn with_filter(
+        projects: Vec<SidebarProjectNode>,
+        focused_thread_id: Option<&str>,
+        initial_filter: &str,
+    ) -> Self {
         let mut modal = Self {
             projects,
             rows: Vec::new(),
@@ -109,7 +118,7 @@ impl TreeModal {
             collapsed_projects: BTreeSet::new(),
             collapsed_threads: BTreeSet::new(),
             search_active: false,
-            search_query: String::new(),
+            search_query: initial_filter.trim().to_owned(),
             pre_search_selection: None,
             started_at: Instant::now(),
         };
@@ -130,6 +139,7 @@ impl TreeModal {
     /// Selects attention first (`Blocked` > `Failed` > `DoneUnread` > deferred/queued),
     /// then running (`active_run_id` / `Working`), otherwise `focused_thread_id`.
     fn initial_selection_index(&self, focused_thread_id: Option<&str>) -> usize {
+        let filtering = self.is_filtering();
         let mut best: Option<(u8, Option<&str>, usize)> = None;
         for (idx, row) in self.rows.iter().enumerate() {
             let TreeRow::Thread {
@@ -137,11 +147,15 @@ impl TreeModal {
                 attention,
                 has_deferred,
                 queued_count,
+                direct_match,
                 ..
             } = row
             else {
                 continue;
             };
+            if filtering && !direct_match {
+                continue;
+            }
             let temp = SidebarThreadNode {
                 meta: (**meta).clone(),
                 attention: crate::protocol::ThreadAttention {
@@ -171,11 +185,39 @@ impl TreeModal {
         if let Some((_, _, idx)) = best {
             return idx;
         }
+        if self.is_filtering() {
+            if let Some(tid) = focused_thread_id
+                && let Some(pos) = self.rows.iter().position(|r| {
+                    matches!(r, TreeRow::Thread { meta, direct_match: true, .. } if meta.thread_id == tid)
+                })
+            {
+                return pos;
+            }
+            if let Some(pos) = self.rows.iter().position(|r| {
+                matches!(
+                    r,
+                    TreeRow::Thread {
+                        direct_match: true,
+                        ..
+                    }
+                )
+            }) {
+                return pos;
+            }
+        }
         if let Some(tid) = focused_thread_id
             && let Some(pos) = self
                 .rows
                 .iter()
                 .position(|r| matches!(r, TreeRow::Thread { meta, .. } if meta.thread_id == tid))
+        {
+            return pos;
+        }
+        if self.is_filtering()
+            && let Some(pos) = self
+                .rows
+                .iter()
+                .position(|r| matches!(r, TreeRow::Thread { .. }))
         {
             return pos;
         }
@@ -270,7 +312,7 @@ impl TreeModal {
                 .iter()
                 .filter_map(|root| {
                     let section = classify_root(root);
-                    if !filtering || query.root_matches(root, "", &proj.title, section) {
+                    if !filtering || query.root_matches(root, &proj.env_id, &proj.title, section) {
                         Some((root, section))
                     } else {
                         None
@@ -298,6 +340,7 @@ impl TreeModal {
                 for (node, section) in matching_roots {
                     self.push_thread(
                         node,
+                        &proj.env_id,
                         &proj.title,
                         section,
                         &[],
@@ -319,6 +362,7 @@ impl TreeModal {
     fn push_thread<'a>(
         &self,
         node: &'a SidebarThreadNode,
+        env_label: &str,
         project_title: &str,
         root_section: SidebarSection,
         ancestors: &[&'a SidebarThreadNode],
@@ -328,22 +372,25 @@ impl TreeModal {
         rows: &mut Vec<TreeRow>,
     ) {
         let ctx = SearchContext {
-            env_label: "",
+            env_label,
             project_title,
             root_section,
             ancestors,
         };
-        let subtree_match = if filtering {
+        let (subtree_match, direct_match) = if filtering {
             let m = query.match_node(node, &ctx);
             if !m.visible {
                 return;
             }
-            m
+            (m, query.node_matches(node, &ctx))
         } else {
-            super::thread_search::SubtreeMatch {
-                visible: true,
-                expand_for_descendant: false,
-            }
+            (
+                super::thread_search::SubtreeMatch {
+                    visible: true,
+                    expand_for_descendant: false,
+                },
+                false,
+            )
         };
         let has_children = !node.children.is_empty();
         let expanded = (filtering && subtree_match.expand_for_descendant)
@@ -359,6 +406,7 @@ impl TreeModal {
             depth,
             has_children,
             expanded,
+            direct_match,
         });
         if has_children && expanded {
             let mut next_ancestors = Vec::with_capacity(ancestors.len() + 1);
@@ -367,6 +415,7 @@ impl TreeModal {
             for child in &node.children {
                 self.push_thread(
                     child,
+                    env_label,
                     project_title,
                     root_section,
                     &next_ancestors,

@@ -201,10 +201,20 @@ impl ThreadPane {
 
     /// Opens the full-screen searchable `/tree` hierarchy overlay.
     pub fn open_tree(&mut self, client: &mut dyn HubClient) -> Result<(), String> {
+        self.open_tree_with_filter("", client)
+    }
+
+    /// Opens `/tree` pre-seeded with a `SearchQuery` filter for cross-project inspection.
+    pub fn open_tree_with_filter(
+        &mut self,
+        initial_filter: &str,
+        client: &mut dyn HubClient,
+    ) -> Result<(), String> {
         self.refresh_sidebar_cache(client);
-        self.tree_modal = Some(TreeModal::new(
+        self.tree_modal = Some(TreeModal::with_filter(
             self.projects.clone(),
             self.thread_id.as_deref(),
+            initial_filter,
         ));
         Ok(())
     }
