@@ -732,6 +732,8 @@ impl Environment for LocalEnvironment {
         let value = self.command(json!({
             "type": "message.dispatch",
             "commandId": command_id(),
+            "createdBy": "user",
+            "creationSource": "web",
             "threadId": thread_id,
             "messageId": message_id,
             "text": text,

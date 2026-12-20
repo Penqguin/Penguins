@@ -138,6 +138,8 @@ fn open_shell_stream_returns_on_v0114_snapshot_and_streams_live_deltas_with_zero
         let send = read_text_json(&mut socket);
         assert_eq!(send["tag"], "orchestration.dispatchCommand");
         assert_eq!(send["payload"]["type"], "message.dispatch");
+        assert_eq!(send["payload"]["createdBy"], "user");
+        assert_eq!(send["payload"]["creationSource"], "web");
         assert_eq!(send["payload"]["deliveryIntent"], "auto");
         assert!(send["payload"]["attachments"].is_array());
         socket
