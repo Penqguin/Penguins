@@ -905,17 +905,26 @@ fn archive_confirmation_surfaces_hub_error_and_disconnected_send_preserves_draft
     let mut pane = new_pane("browse");
     pane.sync_initial(&mut client).unwrap();
 
-    // 1. Disconnected send preserves the exact raw editor text (including escaped `//new`) so
-    //    retrying Enter sends `"/new"` as a prompt instead of triggering `/new` command mode.
+    // 1. Disconnected send holds the uncertain text separately (ADR 0010) until explicit Alt+R,
+    //    restoring raw editor text (including escaped `//new`) so retrying Enter sends `"/new"`
+    //    as a prompt instead of triggering `/new` command mode.
     for ch in "//new".chars() {
         pane.handle_key(key(KeyCode::Char(ch)), &mut client)
             .unwrap();
     }
     pane.handle_key(key(KeyCode::Enter), &mut client).unwrap();
-    assert_eq!(pane.composer.text(), "//new");
+    assert_eq!(pane.composer.text(), "");
     assert!(!pane.composer.new_thread_mode);
     assert!(
-        pane.toast().unwrap_or_default().contains("draft preserved"),
+        pane.toast().unwrap_or_default().contains("Alt+R"),
+        "toast was: {:?}",
+        pane.toast()
+    );
+    pane.handle_key(key_mod(KeyCode::Char('r'), KeyModifiers::ALT), &mut client)
+        .unwrap();
+    assert_eq!(pane.composer.text(), "//new");
+    assert!(
+        pane.toast().unwrap_or_default().contains("duplicate"),
         "toast was: {:?}",
         pane.toast()
     );
