@@ -116,7 +116,7 @@ impl Sidebar {
         }
 
         self.rows = rows;
-        if self.selected >= self.rows.len() {
+        if self.selected != super::NO_SELECTION && self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
         }
     }
@@ -449,10 +449,14 @@ impl Sidebar {
         }
 
         let view_h = list_area.height as usize;
-        if self.selected < self.scroll_offset {
-            self.scroll_offset = self.selected;
-        } else if view_h > 0 && self.selected >= self.scroll_offset + view_h {
-            self.scroll_offset = self.selected + 1 - view_h;
+        if self.selected < self.rows.len() {
+            if self.selected < self.scroll_offset {
+                self.scroll_offset = self.selected;
+            } else if view_h > 0 && self.selected >= self.scroll_offset + view_h {
+                self.scroll_offset = self.selected + 1 - view_h;
+            }
+        } else if self.scroll_offset >= self.rows.len() {
+            self.scroll_offset = self.rows.len().saturating_sub(view_h);
         }
 
         let w = list_area.width as usize;
@@ -499,6 +503,8 @@ impl Sidebar {
 
         if let Some(modal) = &self.modal {
             modal.render(area, frame, self.theme);
+        } else if let Some(inspector) = &self.workflow_inspector {
+            inspector.render(area, frame, self.theme);
         }
     }
 

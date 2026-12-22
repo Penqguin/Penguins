@@ -344,6 +344,31 @@ pub(super) fn route_switch_target(
                 project_id,
                 side_chat_id,
                 open_new_side_chat,
+                show_startup_art: false,
+            },
+        ));
+    }
+}
+
+/// Routes a startup welcome navigation event (preserving startup pixel art) to the active chat
+/// pane in `window_id`.
+pub(super) fn route_startup_welcome(
+    core: &Core,
+    window_id: Option<&str>,
+    env_id: String,
+    project_id: Option<String>,
+    outgoing: &mut Vec<(OutboundTarget, HubEvent)>,
+) {
+    if let Some(target) = target_chat_pane(core, window_id) {
+        outgoing.push((
+            target,
+            HubEvent::SwitchPaneTarget {
+                env_id,
+                thread_id: None,
+                project_id,
+                side_chat_id: None,
+                open_new_side_chat: false,
+                show_startup_art: true,
             },
         ));
     }

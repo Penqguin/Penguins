@@ -168,6 +168,7 @@ fn a_rejected_browse_replay_can_still_receive_the_next_sidebar_switch() {
                     project_id: None,
                     side_chat_id: None,
                     open_new_side_chat: false,
+                    show_startup_art: false,
                 };
                 serde_json::to_writer(&mut stream, &HubWireMessage::Event { event }).unwrap();
                 stream.write_all(b"\n").unwrap();

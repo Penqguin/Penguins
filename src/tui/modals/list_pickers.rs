@@ -257,6 +257,7 @@ impl ThreadPickerModal {
         let w = list_area.width as usize;
         let visible = list_area.height as usize;
         let start = self.selected.saturating_sub(visible.saturating_sub(1));
+        let num_width = self.threads.len().max(1).to_string().len();
         let lines: Vec<Line<'static>> = if self.filtered.is_empty() {
             vec![Line::styled("  No matching threads", theme.dim())]
         } else {
@@ -278,7 +279,8 @@ impl ThreadPickerModal {
                         .unwrap_or_default();
                     let kind_tag = if t.is_side_chat { " [Side chat]" } else { "" };
                     let text = format!(
-                        "{marker}[{}] {}{} · {}{branch}",
+                        "{marker}{:>num_width$}. [{}] {}{} · {}{branch}",
+                        idx + 1,
                         t.attention.label(),
                         one_line(&t.title),
                         kind_tag,

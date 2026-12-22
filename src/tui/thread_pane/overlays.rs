@@ -104,8 +104,8 @@ impl ThreadPane {
         let Some(overlay) = self.left_sidebar_overlay.as_mut() else {
             return Ok(());
         };
-        // Forward all keys directly to an active modal inside the overlay (Rename/Archive/etc.).
-        if overlay.modal.is_some() {
+        // Forward all keys directly to an active modal or workflow inspector inside the overlay.
+        if overlay.modal.is_some() || overlay.inspected_workflow().is_some() {
             let res = overlay.handle_key(key, client);
             if overlay.should_quit {
                 self.left_sidebar_overlay = None;
@@ -260,6 +260,7 @@ impl ThreadPane {
         for proj in &self.projects {
             collect_picker_threads(&proj.threads, &proj.title, &mut items);
         }
+        self.record_thread_picker_numbers(&items);
         self.modal = Some(Modal::ThreadPicker(ThreadPickerModal::new(
             items,
             self.thread_id.as_deref(),

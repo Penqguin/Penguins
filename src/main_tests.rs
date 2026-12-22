@@ -256,227 +256,8 @@ fn setup_hub(label: &str, cwd: &Path) -> (TestTmuxGuard, Arc<HubServer>, thread:
     )
 }
 
-#[test]
-fn live_resume_preserves_active_split_pane_and_sends_no_switch() {
-    if !tmux_available() {
-        return;
-    }
-    let cwd = std::env::current_dir().unwrap();
-    let (guard, server, srv_handle) = setup_hub("resume", &cwd);
-    let runner = RealTmux {
-        socket: Some(guard.socket.clone()),
-    };
-    let layout = TmuxLayout::new(
-        RealTmux {
-            socket: Some(guard.socket.clone()),
-        },
-        "penguins",
-    );
-
-    layout
-        .ensure_browse_window(&cwd, "sleep 60", "sleep 60", 24)
-        .unwrap();
-    let browse_win_id = layout.browse_window_id().unwrap();
-    let pane_t1 = layout
-        .list_window_panes(Some(&browse_win_id))
-        .into_iter()
-        .find(|p| p.role == "thread")
-        .unwrap();
-    let pane_t2_id = layout
-        .split_thread_pane(Some(&browse_win_id), true, "split-t2", &cwd, "sleep 60")
-        .unwrap();
-    let _ = runner.run(&["select-pane", "-t", &pane_t2_id]);
-
-    let mut c1 = UnixSocketHubClient::connect(&guard.hub_sock).unwrap();
-    c1.request(HubRequest::BindClientWindow {
-        window_id: None,
-        tmux_pane_id: Some(pane_t1.tmux_pane_id.clone()),
-    })
-    .unwrap();
-    c1.request(HubRequest::SubscribeThread {
-        pane_id: "browse".into(),
-        env_id: "local".into(),
-        thread_id: Some("t1".into()),
-        project_id: Some("proj".into()),
-    })
-    .unwrap();
-
-    let mut c2 = UnixSocketHubClient::connect(&guard.hub_sock).unwrap();
-    c2.request(HubRequest::BindClientWindow {
-        window_id: None,
-        tmux_pane_id: Some(pane_t2_id.clone()),
-    })
-    .unwrap();
-    c2.request(HubRequest::SubscribeThread {
-        pane_id: "split-t2".into(),
-        env_id: "local".into(),
-        thread_id: Some("t2".into()),
-        project_id: Some("proj".into()),
-    })
-    .unwrap();
-
-    // Stale saved state points to t1 while t2 is live and active!
-    let mut saved = WorkspaceState::for_path(&guard.state_path);
-    let scope = WorkspaceState::tmux_scope_key(Some(&guard.socket), "penguins");
-    saved.set_last_workspace_for_scope(
-        &scope,
-        Some(LastWorkspaceView {
-            env_id: "local".into(),
-            project_id: Some("proj".into()),
-            thread_id: Some("t1".into()),
-            side_open: false,
-            selected_side_chat_id: None,
-        }),
-    );
-
-    let mut cli = UnixSocketHubClient::connect(&guard.hub_sock).unwrap();
-    prepare_tmux_launch(
-        &cwd,
-        None,
-        true,
-        Some(&guard.socket),
-        "penguins",
-        &guard.hub_sock,
-        &Config::default(),
-        &saved,
-        "penguins",
-        Some("sleep 60"),
-        &mut cli,
-        &layout,
-    )
-    .unwrap();
-
-    let active = layout
-        .list_window_panes(Some(&browse_win_id))
-        .into_iter()
-        .find(|p| p.active)
-        .unwrap();
-    assert_eq!(
-        active.tmux_pane_id, pane_t2_id,
-        "live --resume must preserve active t2 pane"
-    );
-    assert!(c1.poll_event(Duration::from_millis(80)).unwrap().is_none());
-    assert!(c2.poll_event(Duration::from_millis(80)).unwrap().is_none());
-
-    server.shutdown();
-    let _ = srv_handle.join();
-}
-
-#[test]
-fn plain_launch_resolves_renamed_browse_by_role_without_touching_manual_shell() {
-    if !tmux_available() {
-        return;
-    }
-    let cwd = std::env::current_dir().unwrap();
-    let (guard, server, srv_handle) = setup_hub("renamed", &cwd);
-    let runner = RealTmux {
-        socket: Some(guard.socket.clone()),
-    };
-    let layout = TmuxLayout::new(
-        RealTmux {
-            socket: Some(guard.socket.clone()),
-        },
-        "penguins",
-    );
-
-    layout
-        .ensure_browse_window(&cwd, "sleep 60", "sleep 60", 24)
-        .unwrap();
-    let browse_win_id = layout.browse_window_id().unwrap();
-    let browse_pane = layout
-        .list_window_panes(Some(&browse_win_id))
-        .into_iter()
-        .find(|p| p.role == "thread")
-        .unwrap();
-    // Rename browse window away from "browse", hide its sidebar (expecting visible), and
-    // focus a separate manual shell window.
-    let _ = runner.run(&["rename-window", "-t", &browse_win_id, "my-chats"]);
-    let sidebar_id = layout
-        .sidebar_pane_in_window(Some(&browse_win_id))
-        .unwrap()
-        .tmux_pane_id;
-    let _ = runner.run(&["kill-pane", "-t", &sidebar_id]);
-    layout.set_window_sidebar_state(&browse_win_id, true, 24);
-    let manual_win_id = runner
-        .run(&[
-            "new-window",
-            "-P",
-            "-F",
-            "#{window_id}",
-            "-t",
-            "=penguins:",
-            "-n",
-            "manual-shell",
-            "sleep 60",
-        ])
-        .unwrap()
-        .stdout
-        .trim()
-        .to_owned();
-    let _ = runner.run(&["select-window", "-t", &manual_win_id]);
-
-    let mut browse_client = UnixSocketHubClient::connect(&guard.hub_sock).unwrap();
-    browse_client
-        .request(HubRequest::BindClientWindow {
-            window_id: None,
-            tmux_pane_id: Some(browse_pane.tmux_pane_id),
-        })
-        .unwrap();
-    browse_client
-        .request(HubRequest::SubscribeThread {
-            pane_id: "browse".into(),
-            env_id: "local".into(),
-            thread_id: Some("t1".into()),
-            project_id: Some("proj".into()),
-        })
-        .unwrap();
-
-    let mut cli = UnixSocketHubClient::connect(&guard.hub_sock).unwrap();
-    let saved = WorkspaceState::in_memory();
-    prepare_tmux_launch(
-        &cwd,
-        None,
-        false,
-        Some(&guard.socket),
-        "penguins",
-        &guard.hub_sock,
-        &Config::default(),
-        &saved,
-        "penguins",
-        Some("sleep 60"),
-        &mut cli,
-        &layout,
-    )
-    .unwrap();
-
-    assert_eq!(
-        layout.window_id(None).as_deref(),
-        Some(browse_win_id.as_str())
-    );
-    assert!(
-        layout
-            .sidebar_pane_in_window(Some(&browse_win_id))
-            .is_some()
-    );
-    assert!(
-        layout
-            .sidebar_pane_in_window(Some(&manual_win_id))
-            .is_none()
-    );
-    let ev = browse_client
-        .poll_event(Duration::from_millis(500))
-        .unwrap();
-    assert!(matches!(
-        ev,
-        Some(HubEvent::SwitchPaneTarget {
-            thread_id: None,
-            ..
-        })
-    ));
-
-    server.shutdown();
-    let _ = srv_handle.join();
-}
+#[path = "main_tests/live_launch.rs"]
+mod live_launch;
 
 #[test]
 fn plain_launch_aborts_before_mutation_when_select_window_fails() {
@@ -563,7 +344,203 @@ fn plain_launch_aborts_before_mutation_when_select_window_fails() {
             r,
             HubRequest::BindClientWindow { .. } | HubRequest::SidebarAction(_)
         )),
-        "must NOT bind or dispatch NewThread after select-window error"
+        "must NOT bind or dispatch startup welcome after select-window error"
+    );
+}
+
+#[test]
+fn new_thread_startup_welcome_wire_compat_with_legacy_daemon_and_client() {
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(tag = "action", rename_all = "snake_case")]
+    enum LegacySidebarAction {
+        NewThread { env_id: String, project_id: String },
+    }
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+    enum LegacyHubRequest {
+        SidebarAction(LegacySidebarAction),
+    }
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum LegacyHubWireMessage {
+        Request { id: u64, request: LegacyHubRequest },
+    }
+
+    // Ordinary NewThread omits `show_startup_art`, staying byte-for-byte compatible with legacy.
+    let ordinary = HubWireMessage::Request {
+        id: 1,
+        request: HubRequest::SidebarAction(SidebarAction::NewThread {
+            env_id: "local".into(),
+            project_id: "proj".into(),
+            show_startup_art: false,
+        }),
+    };
+    let ordinary_json = serde_json::to_value(&ordinary).unwrap();
+    assert_eq!(
+        ordinary_json,
+        serde_json::json!({
+            "kind": "request",
+            "id": 1,
+            "request": {
+                "type": "sidebar_action",
+                "data": {
+                    "action": "new_thread",
+                    "env_id": "local",
+                    "project_id": "proj",
+                }
+            }
+        })
+    );
+
+    // Legacy client JSON without `show_startup_art` defaults to ordinary NewThread (`false`).
+    let decoded: HubWireMessage = serde_json::from_value(ordinary_json).unwrap();
+    assert_eq!(decoded, ordinary);
+
+    // Startup welcome reuses `new_thread` with `show_startup_art: true`; legacy daemons ignore
+    // the unknown field and accept the request as ordinary `NewThread`.
+    let welcome = HubWireMessage::Request {
+        id: 2,
+        request: HubRequest::SidebarAction(SidebarAction::NewThread {
+            env_id: "local".into(),
+            project_id: "proj".into(),
+            show_startup_art: true,
+        }),
+    };
+    let welcome_json = serde_json::to_string(&welcome).unwrap();
+    assert!(welcome_json.contains("\"show_startup_art\":true"));
+    let legacy_decoded: LegacyHubWireMessage = serde_json::from_str(&welcome_json).unwrap();
+    assert_eq!(
+        legacy_decoded,
+        LegacyHubWireMessage::Request {
+            id: 2,
+            request: LegacyHubRequest::SidebarAction(LegacySidebarAction::NewThread {
+                env_id: "local".into(),
+                project_id: "proj".into(),
+            }),
+        }
+    );
+}
+
+#[test]
+fn plain_reattach_succeeds_against_legacy_daemon_socket() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(tag = "action", rename_all = "snake_case")]
+    enum LegacySidebarAction {
+        NewThread { env_id: String, project_id: String },
+    }
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+    enum LegacyHubRequest {
+        GetSidebarSnapshot,
+        BindClientWindow {
+            window_id: Option<String>,
+            tmux_pane_id: Option<String>,
+        },
+        SidebarAction(LegacySidebarAction),
+    }
+    #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum LegacyHubWireMessage {
+        Request { id: u64, request: LegacyHubRequest },
+    }
+
+    struct ExistingBrowseTmux;
+    impl TmuxRunner for ExistingBrowseTmux {
+        fn run(&self, args: &[&str]) -> Result<TmuxOutput, String> {
+            let stdout = match args.first().copied() {
+                Some("list-windows") => "@42\tbrowse\n".into(),
+                Some("list-panes") => "%1\tthread\t1\t0\t100\n".into(),
+                Some("show-options") => "0\n".into(),
+                _ => String::new(),
+            };
+            Ok(TmuxOutput {
+                stdout,
+                stderr: String::new(),
+                success: true,
+            })
+        }
+        fn run_interactive(&self, _args: &[&str]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sock_path = std::env::temp_dir().join(format!(
+        "penguins-legacy-daemon-{}-{nanos}.sock",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let received_new_thread = Arc::new(Mutex::new(None));
+    let received_clone = Arc::clone(&received_new_thread);
+
+    let srv = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let reader = BufReader::new(stream);
+        for line in reader.lines() {
+            let line = line.unwrap();
+            let LegacyHubWireMessage::Request { id, request } =
+                serde_json::from_str(&line).expect("legacy daemon must accept reattach request");
+            let response = match request {
+                LegacyHubRequest::GetSidebarSnapshot => HubResponse::Sidebar(SidebarSnapshot {
+                    projects: vec![SidebarProjectNode {
+                        env_id: "local".into(),
+                        id: "proj".into(),
+                        title: "Proj".into(),
+                        workspace_root: "/tmp/proj".into(),
+                        threads: vec![],
+                    }],
+                    ..SidebarSnapshot::default()
+                }),
+                LegacyHubRequest::BindClientWindow { .. } => HubResponse::Ok,
+                LegacyHubRequest::SidebarAction(LegacySidebarAction::NewThread {
+                    env_id,
+                    project_id,
+                }) => {
+                    *received_clone.lock().unwrap() = Some((env_id, project_id));
+                    HubResponse::Ok
+                }
+            };
+            serde_json::to_writer(&mut writer, &HubWireMessage::Response { id, response }).unwrap();
+            writer.write_all(b"\n").unwrap();
+            writer.flush().unwrap();
+        }
+    });
+
+    let mut client = UnixSocketHubClient::connect(&sock_path).unwrap();
+    let layout = TmuxLayout::new(ExistingBrowseTmux, "penguins");
+    let res = prepare_tmux_launch(
+        Path::new("/tmp"),
+        None,
+        false,
+        Some("s"),
+        "penguins",
+        &sock_path,
+        &Config::default(),
+        &WorkspaceState::in_memory(),
+        "penguins",
+        Some("sleep 60"),
+        &mut client,
+        &layout,
+    );
+    drop(client);
+    srv.join().unwrap();
+    let _ = std::fs::remove_file(&sock_path);
+
+    assert!(
+        res.is_ok(),
+        "plain reattach failed on legacy daemon: {res:?}"
+    );
+    assert_eq!(
+        *received_new_thread.lock().unwrap(),
+        Some(("local".to_owned(), "proj".to_owned()))
     );
 }
 
@@ -631,4 +608,100 @@ fn cold_resume_scopes_by_socket_session_and_validates_stale_targets() {
     let (_, proj_id, tid) = validate_cold_resume_view(Some(&valid), &snapshot);
     assert_eq!(proj_id.as_deref(), Some("proj"));
     assert_eq!(tid.as_deref(), Some("live-1"));
+}
+
+#[test]
+fn t3_passthrough_preserves_tui_flags_and_internal_routes() {
+    let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+
+    // No-arg TUI, Penguins flags, and internal routes never route to `t3`.
+    assert!(t3_cli::extract_passthrough_args(&os(&[])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["-h"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["--help"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["-V"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["--version"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["-p", "status"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["--project", "thread"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["--resume"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["--no-tmux"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["-L", "sock"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["--session", "s"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["__hub", "--socket", "/tmp/x"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["__sidebar", "--socket", "/tmp/x"])).is_none());
+    assert!(t3_cli::extract_passthrough_args(&os(&["__thread", "--socket", "/tmp/x"])).is_none());
+
+    // Explicit `t3` escape strips only the leading `t3`.
+    assert_eq!(
+        t3_cli::extract_passthrough_args(&os(&["t3"])),
+        Some(os(&[]))
+    );
+    assert_eq!(
+        t3_cli::extract_passthrough_args(&os(&["t3", "--help"])),
+        Some(os(&["--help"]))
+    );
+    assert_eq!(
+        t3_cli::extract_passthrough_args(&os(&["t3", "t3", "--version"])),
+        Some(os(&["t3", "--version"]))
+    );
+    assert_eq!(
+        t3_cli::extract_passthrough_args(&os(&["t3", "__hub"])),
+        Some(os(&["__hub"]))
+    );
+
+    // Every native `t3` subcommand forwards verbatim including trailing flags.
+    for sub in t3_cli::NATIVE_SUBCOMMANDS {
+        assert_eq!(
+            t3_cli::extract_passthrough_args(&os(&[sub, "--help", "-p", "x"])),
+            Some(os(&[sub, "--help", "-p", "x"]))
+        );
+    }
+
+    // Existing `parse_args` continues to accept Penguins flags whose values match t3 names.
+    assert_eq!(
+        parse_args(&["-p".into(), "status".into()]),
+        Ok(CliAction::Launch {
+            project: Some("status".into()),
+            resume: false,
+            no_tmux: false,
+            tmux_socket: None,
+            session: DEFAULT_SESSION.into(),
+        })
+    );
+}
+
+#[test]
+fn t3_recursion_guard_and_help_copy() {
+    assert_eq!(t3_cli::next_forward_depth(None), Ok(1));
+    assert_eq!(
+        t3_cli::next_forward_depth(Some(std::ffi::OsStr::new(""))),
+        Ok(1)
+    );
+    assert_eq!(
+        t3_cli::next_forward_depth(Some(std::ffi::OsStr::new("0"))),
+        Ok(1)
+    );
+    assert!(t3_cli::next_forward_depth(Some(std::ffi::OsStr::new("1"))).is_err());
+    assert!(t3_cli::next_forward_depth(Some(std::ffi::OsStr::new("bad"))).is_err());
+
+    let help = format_help();
+    assert!(help.contains("penguins t3 [ARGS...]"));
+    assert!(help.contains("uninstall"));
+    assert!(help.contains("docs/t3-cli.md"));
+}
+
+#[test]
+fn parse_args_unknown_error_points_to_t3_escape() {
+    let err = parse_args(&["bogus".into()]).unwrap_err();
+    assert!(err.contains("penguins t3"), "got: {err}");
+}
+
+#[test]
+fn decode_penguins_args_rejects_non_utf8_with_escape_hint() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = OsString::from(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+        let err = decode_penguins_args(&[bad]).unwrap_err();
+        assert!(err.contains("penguins t3"), "got: {err}");
+    }
 }

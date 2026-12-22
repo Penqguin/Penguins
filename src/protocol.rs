@@ -562,6 +562,10 @@ pub enum SidebarAction {
     NewThread {
         env_id: String,
         project_id: String,
+        /// When true, opens the startup welcome New chat screen with startup pixel art (used on
+        /// plain reattach; older daemons ignore this optional field and still open New chat).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        show_startup_art: bool,
     },
     NextBlocked {
         current_thread_id: Option<String>,
@@ -814,6 +818,8 @@ pub enum HubEvent {
         side_chat_id: Option<String>,
         #[serde(default)]
         open_new_side_chat: bool,
+        #[serde(default)]
+        show_startup_art: bool,
     },
     OpenTreeOverlay,
     OpenThreadsOverlay,

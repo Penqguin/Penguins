@@ -393,7 +393,8 @@ impl ThreadPane {
                 overlay_w,
                 self.last_area.height,
             );
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            if overlay.inspected_workflow().is_none()
+                && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
                 && !rect_contains(rect, mouse.column, mouse.row)
             {
                 self.left_sidebar_overlay = None;

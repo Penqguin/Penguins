@@ -518,6 +518,7 @@ impl HubClient for StandaloneHubClient {
                     project_id: Some(project_id),
                     side_chat_id: None,
                     open_new_side_chat: false,
+                    show_startup_art: false,
                 });
                 Ok(HubResponse::Ok)
             }
@@ -531,6 +532,7 @@ impl HubClient for StandaloneHubClient {
                                 project_id: None,
                                 side_chat_id: None,
                                 open_new_side_chat: false,
+                                show_startup_art: false,
                             });
                             Ok(HubResponse::NextBlockedResult {
                                 env_id: next.env_id,
@@ -549,6 +551,7 @@ impl HubClient for StandaloneHubClient {
                         project_id: None,
                         side_chat_id: None,
                         open_new_side_chat: false,
+                        show_startup_art: false,
                     });
                     Ok(HubResponse::Ok)
                 }
@@ -563,16 +566,22 @@ impl HubClient for StandaloneHubClient {
                         project_id: None,
                         side_chat_id: Some(side_chat_id),
                         open_new_side_chat: false,
+                        show_startup_art: false,
                     });
                     Ok(HubResponse::Ok)
                 }
-                SidebarAction::NewThread { env_id, project_id } => {
+                SidebarAction::NewThread {
+                    env_id,
+                    project_id,
+                    show_startup_art,
+                } => {
                     self.pending_events.push_back(HubEvent::SwitchPaneTarget {
                         env_id,
                         thread_id: None,
                         project_id: Some(project_id),
                         side_chat_id: None,
                         open_new_side_chat: false,
+                        show_startup_art,
                     });
                     Ok(HubResponse::Ok)
                 }

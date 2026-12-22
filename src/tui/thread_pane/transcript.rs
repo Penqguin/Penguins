@@ -3,7 +3,7 @@ use crate::files::{relative_path, shorten_path};
 use crate::markdown;
 use crate::models::format_model_selection;
 use crate::protocol::{ActivityEntry, ActivityEntryKind, AttentionState, TranscriptMessage};
-use crate::theme::{Theme, display_width, truncate_to_width, wrap_styled_line};
+use crate::theme::{Theme, display_width, spinner_frame, truncate_to_width, wrap_styled_line};
 use crate::{one_line, terminal_text};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -209,10 +209,7 @@ impl ThreadPane {
                         }
                         AttentionState::Failed => Span::styled(" [FAILED] ", self.theme.error()),
                         AttentionState::Working => Span::styled(
-                            format!(
-                                " [{} working] ",
-                                crate::tui::mascot::working_frame(elapsed_ms, w)
-                            ),
+                            format!(" [{} working] ", spinner_frame(elapsed_ms)),
                             self.theme.accent(),
                         ),
                         AttentionState::DoneUnread => {
@@ -273,11 +270,7 @@ impl ThreadPane {
                 )
             };
 
-        let mut row1 = vec![
-            Span::styled("🐧 ", self.theme.bold()),
-            Span::styled(title, self.theme.bold()),
-            status_badge,
-        ];
+        let mut row1 = vec![Span::styled(title, self.theme.bold()), status_badge];
         if let Some(b) = branch
             && !b.is_empty()
         {
@@ -429,7 +422,7 @@ impl ThreadPane {
             );
             let welcome = [
                 Line::from(vec![
-                    Span::styled("  🐧 Welcome to Penguins", self.theme.accent_bold()),
+                    Span::styled("  Welcome to Penguins", self.theme.accent_bold()),
                     Span::styled(" — New chat", self.theme.dim()),
                 ]),
                 Line::from(vec![
@@ -455,11 +448,15 @@ impl ThreadPane {
                         .len()
                 })
                 .sum();
-            let mut lines = crate::tui::mascot::snowboarder(
-                self.theme,
-                area.width,
-                usize::from(area.height).saturating_sub(text_rows),
-            );
+            let mut lines = if self.show_startup_art {
+                crate::tui::mascot::snowboarder(
+                    self.theme,
+                    area.width,
+                    usize::from(area.height).saturating_sub(text_rows),
+                )
+            } else {
+                vec![Line::raw("")]
+            };
             lines.extend(welcome);
             return vec![RenderedItem {
                 activity_id: None,

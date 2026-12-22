@@ -1,9 +1,12 @@
 //! Penguins CLI entrypoint.
 //!
 //! Dispatches top-level user invocations (default tmux workspace, `--no-tmux`
-//! standalone mode, `--project`, `--resume`, optional `-L <tmux-socket>`) as
-//! well as internal pane/daemon subcommands (`__hub`, `__sidebar`, `__thread`)
-//! spawned inside the `penguins` tmux session.
+//! standalone mode, `--project`, `--resume`, optional `-L <tmux-socket>`),
+//! direct passthrough to the installed `t3` CLI (`penguins <subcommand> ...`
+//! and `penguins t3 ...`), and internal pane/daemon subcommands (`__hub`,
+//! `__sidebar`, `__thread`) spawned inside the `penguins` tmux session.
+
+mod t3_cli;
 
 use penguins::config::Config;
 use penguins::env::local::LocalEnvironment;
@@ -20,6 +23,7 @@ use penguins::tmux::layout::{LaunchTarget, RegisteredProject, TmuxLayout, resolv
 use penguins::tmux::shell::posix_quote;
 use penguins::tmux::{RealTmux, TmuxRunner};
 use penguins::tui::{run_sidebar_loop, run_standalone, run_thread_pane_loop_scoped};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
@@ -107,7 +111,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "-h" | "--help" => return Ok(CliAction::Help),
             other => {
                 return Err(format!(
-                    "Unexpected argument `{other}`. Run `penguins --help` for usage."
+                    "Unexpected argument `{other}`. Run `penguins --help` for usage, or `penguins t3 ...` to forward directly to the installed `t3` CLI."
                 ));
             }
         }
@@ -249,13 +253,15 @@ fn parse_thread_args(args: &[String]) -> Result<CliAction, String> {
     })
 }
 
-fn print_help() {
-    println!(
+fn format_help() -> String {
+    format!(
         "\
 Penguins {} — tmux-backed terminal workspace and alt-screen TUI for T3 Code
 
 USAGE:
   penguins [OPTIONS]
+  penguins <T3_SUBCOMMAND> [ARGS...]
+  penguins t3 [ARGS...]
 
 OPTIONS:
   -p, --project <PATH>     Focus or open the project at PATH
@@ -264,9 +270,16 @@ OPTIONS:
   -L, --tmux-socket <NAME> Use an isolated tmux server socket instead of the default server
       --session <NAME>     Override the tmux session name (default: penguins)
   -V, --version            Print version
-  -h, --help               Print this help",
-        env!("CARGO_PKG_VERSION")
-    );
+  -h, --help               Print this help
+
+{}",
+        env!("CARGO_PKG_VERSION"),
+        t3_cli::help_section()
+    )
+}
+
+fn print_help() {
+    println!("{}", format_help());
 }
 
 fn tmux_available() -> bool {
@@ -484,10 +497,13 @@ fn prepare_tmux_launch<R: TmuxRunner>(
                     registered.first().map(|p| p.id.clone()).unwrap_or_default()
                 }
             };
-            // Always open welcome New chat on plain reattach; never force Sidebar visible.
+            // Always open welcome New chat (with startup art) on plain reattach; reuse
+            // `SidebarAction::NewThread` with an optional default field so legacy daemons ignore
+            // `show_startup_art` and still open New chat instead of rejecting the request.
             client.request(HubRequest::SidebarAction(SidebarAction::NewThread {
                 env_id: "local".into(),
                 project_id: target_project_id,
+                show_startup_art: true,
             }))?;
         }
     }
@@ -542,16 +558,31 @@ fn run_launch(
     layout.attach(inside_tmux)
 }
 
-fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+fn decode_penguins_args(raw_args: &[OsString]) -> Result<Vec<String>, String> {
+    raw_args
+        .iter()
+        .map(|arg| {
+            arg.to_str().map(str::to_owned).ok_or_else(|| {
+                "Non-UTF-8 arguments are not supported by Penguins options. Use `penguins t3 ...` to forward raw arguments to the installed `t3` CLI.".to_owned()
+            })
+        })
+        .collect()
+}
+
+fn run() -> Result<ExitCode, String> {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(t3_args) = t3_cli::extract_passthrough_args(&raw_args) {
+        return t3_cli::exec_passthrough(&t3_args);
+    }
+    let args = decode_penguins_args(&raw_args)?;
     match parse_args(&args)? {
         CliAction::Version => {
             println!("penguins {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         CliAction::Help => {
             print_help();
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         CliAction::Launch {
             project,
@@ -559,7 +590,10 @@ fn run() -> Result<(), String> {
             no_tmux,
             tmux_socket,
             session,
-        } => run_launch(project, resume, no_tmux, tmux_socket, session),
+        } => {
+            run_launch(project, resume, no_tmux, tmux_socket, session)?;
+            Ok(ExitCode::SUCCESS)
+        }
         CliAction::Hub {
             socket,
             session,
@@ -583,12 +617,14 @@ fn run() -> Result<(), String> {
                 .with_tmux(session, runner)
                 .with_tmux_socket(tmux_socket)
                 .with_sidebar_width(config.sidebar_width);
-            server.run()
+            server.run()?;
+            Ok(ExitCode::SUCCESS)
         }
         CliAction::Sidebar { socket } => {
             let config = Config::load_default();
             let client = UnixSocketHubClient::connect(&socket)?;
-            run_sidebar_loop(Box::new(client), config)
+            run_sidebar_loop(Box::new(client), config)?;
+            Ok(ExitCode::SUCCESS)
         }
         CliAction::Thread {
             socket,
@@ -608,14 +644,15 @@ fn run() -> Result<(), String> {
                 thread_id,
                 project_id,
                 scope,
-            )
+            )?;
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("penguins: {}", terminal_text(&error));
             ExitCode::FAILURE

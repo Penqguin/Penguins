@@ -55,6 +55,16 @@ An interactive tmux shell pane opened in a Thread's checkout or git worktree (lo
 **Workflow**  
 A durable multi-step run in an Environment that can pause for a human question and surface in Sidebar triage.
 
+**Workflow inspector**
+The read-only Sidebar view of a Workflow's latest Triage snapshot details, including stale state when disconnected or removed, without issuing mutations or network calls.
+
+**Triage snapshot**
+The shared view of Environments, Projects, Threads, and Workflows derived from triage for monitoring, the Sidebar, and tree views.
+_Avoid_: Job registry
+
+**CLI forwarding**
+Passing T3 Code CLI invocations directly to the installed `t3` binary instead of reimplementing version-sensitive commands inside Penguins.
+
 **Attention state**  
 The Sidebar triage state for a Thread or Workflow, ordered by priority: `Blocked`, `Failed`, `Working`, `Done` (unread), or `Idle`. Tracks `Deferred` separately per pending request ID and shows queued follow-up counts alongside the state.
 

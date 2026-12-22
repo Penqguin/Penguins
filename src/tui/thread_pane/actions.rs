@@ -15,6 +15,8 @@ use crate::tui::modals::{
     SkillPickerModal, WorktreePickerModal,
 };
 
+mod slash_selection;
+
 impl ThreadPane {
     pub(super) fn handle_composer_action(
         &mut self,
@@ -182,9 +184,7 @@ impl ThreadPane {
                 self.set_toast("New chat: configure selectors or type your first message");
             }
             Command::Threads => self.open_thread_picker(client)?,
-            Command::Thread => {
-                self.open_thread_picker(client)?;
-            }
+            Command::Thread => self.handle_thread_command(&argument, client)?,
             Command::Tree => self.open_tree(client)?,
             Command::Sidebar => {
                 let mode = match argument.to_ascii_lowercase().as_str() {
@@ -241,7 +241,7 @@ impl ThreadPane {
                 }))?;
                 self.set_toast("Registered current directory");
             }
-            Command::Model => self.open_model_picker(client)?,
+            Command::Model => self.handle_model_command(&argument, false, client)?,
             Command::Skills => {
                 let skills = self.skill_index.all().to_vec();
                 self.modal = Some(Modal::SkillPicker(SkillPickerModal::new(skills)));
@@ -303,27 +303,7 @@ impl ThreadPane {
     ) -> Result<(), String> {
         match result {
             ModalResult::Model(selection) => {
-                if self.side_model_picker_active {
-                    self.side_model_picker_active = false;
-                    if self.side_chat.new_mode {
-                        self.side_chat.composer.new_options.model = Some(selection);
-                    } else if let Some(sid) = self.side_chat.selected_id.clone() {
-                        client.request(HubRequest::ThreadCommand(ThreadCommand::SetModel {
-                            env_id: self.env_id.clone(),
-                            thread_id: sid,
-                            model: selection,
-                        }))?;
-                    }
-                } else if self.composer.new_thread_mode {
-                    self.composer.new_options.model = Some(selection);
-                    self.save_project_defaults_from_composer();
-                } else if let Some(tid) = self.thread_id.clone() {
-                    client.request(HubRequest::ThreadCommand(ThreadCommand::SetModel {
-                        env_id: self.env_id.clone(),
-                        thread_id: tid,
-                        model: selection,
-                    }))?;
-                }
+                let _ = self.apply_model_selection_result(selection, client)?;
             }
             ModalResult::Worktree(target) => {
                 match &target {

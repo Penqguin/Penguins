@@ -43,9 +43,9 @@ Closing Penguins leaves any active turn running in T3 Code; queued follow-ups he
 
 ## Terminal interface
 
-- The terminal's normal scrollback holds the session header card (`🐧 Penguins`), user prompts (`›`), Markdown assistant replies (`•`), and completed tool/command/file-change activity cells.
-- While a turn runs, the Thread header shows a penguin waddling back and forth or a compact spinner in narrow panes. The bottom bar shows current activity, elapsed time, and `esc to interrupt`, above a hairline-framed `›` composer and split contextual footer.
-- The interface uses the terminal’s palette with cyan accents and amber request highlights. The snowboarder uses the logo’s colors and switches to monochrome with `NO_COLOR`.
+- The terminal's normal scrollback holds the session header card (`Penguins`), user prompts (`›`), Markdown assistant replies (`•`), and completed tool/command/file-change activity cells.
+- While a turn runs, the Thread header shows a compact spinner. The bottom bar shows current activity, elapsed time, and `esc to interrupt`, above a hairline-framed `›` composer and split contextual footer.
+- The interface uses the terminal’s palette with cyan accents and amber request highlights. The startup snowboarder uses the logo’s colors and switches to monochrome with `NO_COLOR`.
 
 ## Thread and navigation behavior
 
@@ -53,6 +53,7 @@ Closing Penguins leaves any active turn running in T3 Code; queued follow-ups he
 - Startup, `/new`, and Sidebar `n` share a welcome screen with a focused Composer and selectors for Project, model, reasoning, branch, and worktree. Defaults are remembered per Project, unsent Drafts are kept separate, and a Thread is created only on first send.
 - Each Penguins window owns one recoverable left **Sidebar** (`Ctrl+S` / `/sidebar`). Visibility and width are remembered per window. Switching Threads replaces only the focused (or last focused) chat pane so manual tmux splits and neighboring panes survive (see [ADR-0009](docs/adr/0009-preserve-window-layout-when-switching-threads.md)).
 - **Running** groups live jobs by project, including work in a side chat or subagent. **Unsettled** lists other open chats and chats needing attention across projects. Expand **Settled** to browse history.
+- Active **Workflows** appear below the thread sections when present. Press `Enter` on a Workflow row to open a read-only snapshot inspector (no network calls or mutations; disconnected or removed rows are labeled stale; press `Esc`, `Enter`, or `q` to close). Use `penguins workflow ...` for live Workflow CLI actions.
 - Press `/` in the sidebar or tree (or run `/activity <filters>`) to search titles, projects and branches. Combine text with filters such as `project:<name>`, `branch:<name>`, `is:running`, `is:blocked`, `is:unread`, `is:failed`, `is:deferred`, `is:side`, `is:subagent`, `is:unsettled` or `is:settled`. Press `Esc` to clear the search.
 - The right **Side chat sidebar** (`Ctrl+G` / `/side`, `Alt+N` / `/side new`) keeps the parent Thread visible beside one selected native T3 Side chat with a compact sibling switcher, independent Composer, Transcript, activity, scroll position, and Draft. Unread and attention indicators remain visible even when collapsed, and incoming events never steal keyboard focus.
 - `/tree` (`Ctrl+T`) opens a full-screen searchable, collapsible hierarchy across Projects with live Attention states and distinct `[Side chat]` and `[Subagent]` labels. Selecting a Side chat opens its parent alongside it.
@@ -76,9 +77,15 @@ focus_left = "Alt+Left"
 focus_right = "Alt+Right"
 ```
 
-Wide New chat views show a pixel-art snowboarding penguin when there is room above the controls.
+Wide startup New chat views show a pixel-art snowboarding penguin when there is room above the controls.
 
 See the [five-phase execution roadmap](docs/plan/roadmap.md).
+
+## Installed T3 Code CLI forwarding
+
+Penguins forwards native `t3` subcommands (such as `penguins project`, `penguins thread`, `penguins workflow`, `penguins status`, and `penguins doctor`) directly to the installed `t3` binary on `PATH` instead of reimplementing version-sensitive commands. Use `penguins t3 [ARGS...]` as the explicit escape hatch for top-level `t3` flags (like `--help` or `--version`), bare `t3`, future subcommands, or colliding names; `-h`/`--help` and `-V`/`--version` remain Penguins flags. Forwarded commands run directly against your T3 Code installation with no confirmation wrappers.
+
+See [installed T3 Code CLI access](docs/t3-cli.md) and [ADR-0015](docs/adr/0015-forward-installed-cli-and-inspect-workflow-snapshots.md).
 
 ## Verification before release
 
@@ -87,4 +94,4 @@ See the [five-phase execution roadmap](docs/plan/roadmap.md).
 - Close and reopen Penguins during a running turn. Confirm it resumes the same thread without duplicating transcript entries and that `/stop` reaches T3 Code.
 - Check startup from a registered project with and without existing threads and from an unfamiliar folder. Confirm the destination project and thread are visible before sending.
 
-See the [glossary](CONTEXT.md) and the [live thread integration decision](docs/adr/0001-use-live-t3-thread-updates.md).
+See the [glossary](CONTEXT.md) ([index](GLOSSARY.md)), the [live thread integration decision](docs/adr/0001-use-live-t3-thread-updates.md), and the [CLI forwarding and Workflow snapshot decision](docs/adr/0015-forward-installed-cli-and-inspect-workflow-snapshots.md).

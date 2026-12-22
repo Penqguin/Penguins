@@ -13,7 +13,8 @@
 //!   muted `(def)` indicator for deferred requests, `+N` queue counts, and compact descendant
 //!   activity badges (including bubbled `▲`) on collapsed rows.
 //! - Keys: `j`/`k` highlight without switching panes; `Space` peeks in-place keeping
-//!   Sidebar focus; `Enter` opens and focuses Composer (or toggles section/project);
+//!   Sidebar focus; `Enter` opens and focuses Composer (or toggles section/project, or opens
+//!   a read-only snapshot inspector for Workflows);
 //!   `h`/`l` or `←`/`→` collapse/expand; `v`/`s` side-by-side split; `w` promotes to dedicated
 //!   Thread window; `n` new thread; `b` jumps to next blocked (auto-expanding ancestors);
 //!   `t` opens Companion shell; `/` live fuzzy + `is:*` status search across all sections;
@@ -37,6 +38,12 @@ use std::time::{Duration, Instant};
 
 mod interaction;
 mod view;
+mod workflow;
+
+pub use workflow::WorkflowInspector;
+
+/// Sentinel stored in [`Sidebar::selected`] when selection has been explicitly cleared.
+pub(super) const NO_SELECTION: usize = usize::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SidebarRow {
@@ -148,6 +155,7 @@ pub struct Sidebar {
     pub filter_active: bool,
     pub filter_query: String,
     pub modal: Option<Modal>,
+    workflow_inspector: Option<WorkflowInspector>,
     pub shortcuts: CompiledShortcuts,
     pub mouse_enabled: bool,
     pub theme: Theme,
@@ -176,6 +184,7 @@ impl Sidebar {
             filter_active: false,
             filter_query: String::new(),
             modal: None,
+            workflow_inspector: None,
             shortcuts: config.compiled_shortcuts(),
             mouse_enabled: config.mouse,
             theme: Theme::detect(),
@@ -257,12 +266,20 @@ impl Sidebar {
             .map(|id| self.ancestor_identities(id))
             .unwrap_or_default();
         self.snapshot = snapshot;
+        if let Some(inspector) = &mut self.workflow_inspector {
+            inspector.sync_snapshot(&self.snapshot);
+        }
         self.rebuild_rows();
         let new_ancestors = prev_identity
             .as_ref()
             .map(|id| self.ancestor_identities(id))
             .unwrap_or_default();
         self.restore_selection(&[prev_identity], &[&new_ancestors, &prev_ancestors]);
+    }
+
+    /// Returns the active read-only Workflow snapshot inspector, if open.
+    pub fn inspected_workflow(&self) -> Option<&WorkflowInspector> {
+        self.workflow_inspector.as_ref()
     }
 
     pub(super) fn clear_filter(&mut self) {
@@ -304,7 +321,17 @@ impl Sidebar {
                 }
             }
         }
-        if self.selected >= self.rows.len() {
+        // ADR-0014: when a selected Workflow disappears and no Workflows/Environment header
+        // remains, clear selection instead of clamping onto an unrelated Thread row.
+        if preferred
+            .iter()
+            .flatten()
+            .any(|ident| matches!(ident, RowIdentity::Workflow(_, _)))
+        {
+            self.selected = NO_SELECTION;
+            return;
+        }
+        if self.selected != NO_SELECTION && self.selected >= self.rows.len() {
             self.selected = self.rows.len().saturating_sub(1);
         }
     }

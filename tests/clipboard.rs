@@ -21,11 +21,14 @@ impl LocalClipboard for RecordingFallback {
 
 #[test]
 fn format_osc52_encodes_utf8_and_wraps_tmux_dcs_passthrough() {
-    let direct = format_osc52("hello 🐧", false);
-    assert_eq!(direct, "\x1b]52;c;aGVsbG8g8J+Qpw==\x07");
+    let direct = format_osc52("hello — café", false);
+    assert_eq!(direct, "\x1b]52;c;aGVsbG8g4oCUIGNhZsOp\x07");
 
-    let tmux = format_osc52("hello 🐧", true);
-    assert_eq!(tmux, "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8g8J+Qpw==\x07\x1b\\");
+    let tmux = format_osc52("hello — café", true);
+    assert_eq!(
+        tmux,
+        "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8g4oCUIGNhZsOp\x07\x1b\\"
+    );
 }
 
 #[test]

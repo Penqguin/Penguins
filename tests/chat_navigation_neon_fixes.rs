@@ -248,6 +248,7 @@ fn hub_bind_client_window_before_subscribe_and_for_oneshot_cli_targets_inactive_
         .request(HubRequest::SidebarAction(SidebarAction::NewThread {
             env_id: "local".into(),
             project_id: "proj".into(),
+            show_startup_art: false,
         }))
         .unwrap();
     let ev = browse_client

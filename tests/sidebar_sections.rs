@@ -760,7 +760,11 @@ fn selection_persists_by_identity_across_section_move_and_n_works_without_active
         .unwrap();
     assert!(hub2.requests.iter().any(|r| matches!(
         r,
-        HubRequest::SidebarAction(SidebarAction::NewThread { env_id, project_id })
+        HubRequest::SidebarAction(SidebarAction::NewThread {
+            env_id,
+            project_id,
+            show_startup_art: false,
+        })
         if env_id == "local" && project_id == "solo"
     )));
 

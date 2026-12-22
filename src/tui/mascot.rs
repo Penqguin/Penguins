@@ -1,16 +1,6 @@
-use crate::theme::{Theme, spinner_frame};
+use crate::theme::Theme;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-
-pub(super) fn working_frame(ms: u128, width: usize) -> &'static str {
-    if width < 64 {
-        return spinner_frame(ms);
-    }
-    const STEPS: [&str; 8] = [
-        "🐧    ", " 🐧   ", "  🐧  ", "   🐧 ", "    🐧", "   🐧 ", "  🐧  ", " 🐧   ",
-    ];
-    STEPS[((ms / 180) % 8) as usize]
-}
 
 // The 24 × 22 pixel grid of docs/assets/mascot.svg. Each terminal cell holds
 // two vertical pixels so the snowboard keeps its proportions.
@@ -128,19 +118,6 @@ mod tests {
         assert_eq!(art[4].spans[11], logo_cell(b'W', b'G'));
         assert_eq!(art[9].spans[5], logo_cell(b'.', b'I'));
         assert_eq!(art[10].spans[5], logo_cell(b'T', b'.'));
-    }
-
-    #[test]
-    fn round_trip_preserves_badge_width() {
-        for step in 0..=8 {
-            let frame = working_frame(step * 180, 64);
-            assert_eq!(Span::raw(frame).width(), 6);
-            assert_eq!(
-                frame.find('🐧'),
-                Some(step.abs_diff(4).abs_diff(4) as usize)
-            );
-            assert_eq!(Span::raw(working_frame(step * 180, 63)).width(), 1);
-        }
     }
 
     #[test]

@@ -23,13 +23,11 @@ use crate::requests::{PendingRequests, Request, Response};
 use crate::skills::SkillIndex;
 use crate::state::WorkspaceState;
 use crate::theme::Theme;
-use crate::tui::TerminalSession;
 use crate::tui::composer::{ComposerState, NewThreadOptions};
 use crate::tui::modals::{Modal, PendingRequestCard};
 use crate::tui::side_chat::SideChatState;
 use crate::tui::sidebar::Sidebar;
 use crate::tui::tree::TreeModal;
-use ratatui::crossterm::event::{self, Event, KeyEventKind, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use std::collections::{BTreeSet, HashMap};
@@ -39,11 +37,15 @@ use std::time::{Duration, Instant};
 mod actions;
 mod create_delivery;
 mod delivery;
+mod event_loop;
 mod interaction;
 mod overlays;
 mod persistence;
 mod side_chat_actions;
 mod transcript;
+
+pub(crate) use event_loop::run_pane_with_session;
+pub use event_loop::{run_thread_pane_loop, run_thread_pane_loop_scoped};
 
 const TOAST_TTL: Duration = Duration::from_secs(2);
 const DRAFT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -69,6 +71,32 @@ struct ItemHitbox {
     y_end: u16,
     item_idx: usize,
     activity_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ThreadPickerIdentity {
+    env_id: String,
+    thread_id: String,
+    parent_thread_id: Option<String>,
+    is_side_chat: bool,
+}
+
+impl ThreadPickerIdentity {
+    pub(super) fn from_item(item: &crate::tui::modals::ThreadPickerItem) -> Self {
+        Self {
+            env_id: item.env_id.clone(),
+            thread_id: item.thread_id.clone(),
+            parent_thread_id: item.parent_thread_id.clone(),
+            is_side_chat: item.is_side_chat,
+        }
+    }
+
+    pub(super) fn matches(&self, item: &crate::tui::modals::ThreadPickerItem) -> bool {
+        self.env_id == item.env_id
+            && self.thread_id == item.thread_id
+            && self.parent_thread_id == item.parent_thread_id
+            && self.is_side_chat == item.is_side_chat
+    }
 }
 
 pub struct ThreadPane {
@@ -135,6 +163,8 @@ pub struct ThreadPane {
     rendered_items_cache: Vec<RenderedItem>,
     total_wrapped_lines: usize,
     viewport_height: usize,
+    show_startup_art: bool,
+    thread_picker_numbers: Vec<ThreadPickerIdentity>,
 }
 
 impl ThreadPane {
@@ -199,6 +229,7 @@ impl ThreadPane {
         }
         let mut side_chat = SideChatState::new(config.side_chat_width);
         side_chat.composer.shortcuts = shortcuts.labels.clone();
+        let show_startup_art = thread_id.is_none();
         Self {
             pane_id,
             env_id,
@@ -261,6 +292,8 @@ impl ThreadPane {
             rendered_items_cache: Vec::new(),
             total_wrapped_lines: 0,
             viewport_height: 1,
+            show_startup_art,
+            thread_picker_numbers: Vec::new(),
         }
     }
 
@@ -518,6 +551,7 @@ impl ThreadPane {
         }
 
         self.snapshot = Some(snap);
+        self.show_startup_art = false;
     }
 
     pub fn switch_thread(
@@ -525,6 +559,17 @@ impl ThreadPane {
         env_id: String,
         thread_id: Option<String>,
         project_id: Option<String>,
+        client: &mut dyn HubClient,
+    ) -> Result<(), String> {
+        self.switch_thread_inner(env_id, thread_id, project_id, false, client)
+    }
+
+    fn switch_thread_inner(
+        &mut self,
+        env_id: String,
+        thread_id: Option<String>,
+        project_id: Option<String>,
+        show_startup_art: bool,
         client: &mut dyn HubClient,
     ) -> Result<(), String> {
         // Persist outgoing dirty draft, scroll position, and Side chat preferences before switching.
@@ -589,6 +634,7 @@ impl ThreadPane {
         (self.env_id, self.thread_id) = target;
         self.project_id = next_project_id;
         self.snapshot = None;
+        self.show_startup_art = show_startup_art && self.thread_id.is_none();
         self.request_card = None;
         self.modal = None;
         self.left_sidebar_overlay = None;
@@ -740,6 +786,7 @@ impl ThreadPane {
                 project_id,
                 side_chat_id,
                 open_new_side_chat,
+                show_startup_art,
             } => {
                 if open_new_side_chat && let Some(parent_id) = thread_id {
                     if self.env_id == env_id && self.thread_id.as_deref() == Some(&parent_id) {
@@ -760,7 +807,8 @@ impl ThreadPane {
                         self.open_parent_with_side_chat(env_id, parent_id, sid, client)?;
                     }
                 } else {
-                    self.switch_thread(env_id, thread_id, project_id, client)?;
+                    let show_art = show_startup_art && thread_id.is_none();
+                    self.switch_thread_inner(env_id, thread_id, project_id, show_art, client)?;
                 }
             }
             HubEvent::OpenTreeOverlay => {
@@ -854,142 +902,6 @@ impl ThreadPane {
         if matches!(res, Ok(HubResponse::Ok)) {
             self.side_chat.unread_ids.remove(&sid);
             self.reported_side_unread_for = Some(key);
-        }
-    }
-}
-
-/// Runs the alt-screen ThreadPane event loop against a Hub client.
-pub fn run_thread_pane_loop(
-    client: Box<dyn HubClient>,
-    config: Config,
-    pane_id: String,
-    env_id: String,
-    thread_id: Option<String>,
-    project_id: Option<String>,
-) -> Result<(), String> {
-    run_thread_pane_loop_scoped(client, config, pane_id, env_id, thread_id, project_id, None)
-}
-
-/// Runs the alt-screen ThreadPane event loop scoped to `workspace_scope` for `--resume` persistence.
-pub fn run_thread_pane_loop_scoped(
-    mut client: Box<dyn HubClient>,
-    config: Config,
-    pane_id: String,
-    env_id: String,
-    thread_id: Option<String>,
-    project_id: Option<String>,
-    workspace_scope: Option<String>,
-) -> Result<(), String> {
-    let mut session =
-        TerminalSession::enter(config.mouse).map_err(|e| format!("enter alt-screen: {e}"))?;
-    let mut pane = ThreadPane::new(pane_id, env_id, thread_id, project_id, &config);
-    pane.workspace_scope = workspace_scope;
-    if let Err(err) = pane.sync_initial(client.as_mut()) {
-        pane.set_toast(err);
-    }
-    run_pane_with_session(&mut session, &mut pane, client.as_mut())
-}
-
-pub(crate) fn run_pane_with_session(
-    session: &mut TerminalSession,
-    pane: &mut ThreadPane,
-    client: &mut dyn HubClient,
-) -> Result<(), String> {
-    let mut prev_mouse = pane.mouse_enabled;
-    loop {
-        if pane.should_quit {
-            if let Err(err) = pane.flush_workspace_state() {
-                pane.should_quit = false;
-                pane.set_toast(format!("Save failed (draft kept): {err}"));
-            } else {
-                return Ok(());
-            }
-        }
-        pane.flush_debounced_save_if_due();
-        if pane.mouse_enabled != prev_mouse {
-            let _ = session.set_mouse(pane.mouse_enabled);
-            prev_mouse = pane.mouse_enabled;
-        }
-        session
-            .terminal
-            .draw(|frame| pane.render(frame, frame.area()))
-            .map_err(|e| format!("draw thread pane: {e}"))?;
-
-        loop {
-            match client.poll_event(Duration::from_millis(0)) {
-                Ok(Some(ev)) => {
-                    let is_shutdown = matches!(ev, HubEvent::Shutdown);
-                    if let Err(err) = pane.apply_hub_event(ev, client) {
-                        pane.set_toast(err);
-                    }
-                    if pane.should_quit {
-                        if let Err(err) = pane.flush_workspace_state() {
-                            if is_shutdown {
-                                return Err(format!("Failed to save state on shutdown: {err}"));
-                            }
-                            pane.should_quit = false;
-                            pane.set_toast(format!("Save failed (draft kept): {err}"));
-                        } else {
-                            return Ok(());
-                        }
-                    }
-                }
-                Ok(None) => break,
-                Err(err) => {
-                    pane.set_toast(format!("Hub disconnected ({err}) — retrying…"));
-                    break;
-                }
-            }
-        }
-
-        if event::poll(Duration::from_millis(40)).map_err(|e| format!("poll event: {e}"))? {
-            match event::read().map_err(|e| format!("read event: {e}"))? {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    pane.notify_tmux_focus(client, false);
-                    if let Err(err) = pane.handle_key(key, client) {
-                        pane.set_toast(err);
-                    }
-                }
-                Event::Mouse(mouse) => {
-                    if matches!(mouse.kind, MouseEventKind::Down(_)) {
-                        pane.notify_tmux_focus(client, false);
-                    }
-                    if let Err(err) = pane.handle_mouse(mouse, client) {
-                        pane.set_toast(err);
-                    }
-                }
-                Event::FocusGained => {
-                    pane.notify_tmux_focus(client, true);
-                    pane.maybe_report_focus_at_bottom(client);
-                    pane.maybe_report_side_focus_at_bottom(client);
-                }
-                Event::Paste(text) => {
-                    pane.notify_tmux_focus(client, false);
-                    pane.handle_paste(&text);
-                }
-                Event::Resize(_, _) => {}
-                _ => {}
-            }
-        } else {
-            match client.poll_event(Duration::from_millis(10)) {
-                Ok(Some(ev)) => {
-                    let is_shutdown = matches!(ev, HubEvent::Shutdown);
-                    if let Err(err) = pane.apply_hub_event(ev, client) {
-                        pane.set_toast(err);
-                    }
-                    if is_shutdown && pane.should_quit {
-                        if let Err(err) = pane.flush_workspace_state() {
-                            return Err(format!("Failed to save state on shutdown: {err}"));
-                        }
-                        return Ok(());
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    pane.set_toast(format!("Hub disconnected ({err}) — retrying…"));
-                    std::thread::sleep(Duration::from_millis(150));
-                }
-            }
         }
     }
 }

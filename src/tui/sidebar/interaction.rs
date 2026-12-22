@@ -1,5 +1,5 @@
 use super::view::thread_indent_cols;
-use super::{Sidebar, SidebarRow};
+use super::{Sidebar, SidebarRow, WorkflowInspector};
 use crate::keybindings::ShortcutAction;
 use crate::protocol::{HubClient, HubRequest, HubResponse, SidebarAction, SidebarToggleMode};
 use crate::tui::modals::{ArchiveDeleteModal, Modal, ModalOutcome, ModalResult, RenameThreadModal};
@@ -14,6 +14,12 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 
 impl Sidebar {
     pub fn handle_key(&mut self, key: KeyEvent, client: &mut dyn HubClient) -> Result<(), String> {
+        if let Some(inspector) = &self.workflow_inspector {
+            if inspector.handle_key(key) {
+                self.workflow_inspector = None;
+            }
+            return Ok(());
+        }
         if let Some(modal) = &mut self.modal {
             match modal.handle_key(key) {
                 ModalOutcome::Continue => return Ok(()),
@@ -141,6 +147,10 @@ impl Sidebar {
                 }) => {
                     self.toggle_project_collapse(&env_id, &project_id);
                 }
+                Some(SidebarRow::Workflow(wf)) => {
+                    self.workflow_inspector =
+                        Some(WorkflowInspector::from_snapshot(wf, &self.snapshot));
+                }
                 _ => {}
             },
             KeyCode::Char('v') if !has_mod => {
@@ -183,7 +193,14 @@ impl Sidebar {
             }
             KeyCode::Char('n') if !has_mod => {
                 if let Some((env_id, project_id)) = self.selected_env_and_project() {
-                    self.dispatch_action(SidebarAction::NewThread { env_id, project_id }, client)?;
+                    self.dispatch_action(
+                        SidebarAction::NewThread {
+                            env_id,
+                            project_id,
+                            show_startup_art: false,
+                        },
+                        client,
+                    )?;
                 }
             }
             KeyCode::Char('b') if !has_mod => {
@@ -303,6 +320,17 @@ impl Sidebar {
         dispatch_open: bool,
     ) -> Result<Option<SidebarRow>, String> {
         if !self.mouse_enabled {
+            return Ok(None);
+        }
+        if let Some(inspector) = &self.workflow_inspector {
+            let area = if self.last_area.width > 0 && self.last_area.height > 0 {
+                self.last_area
+            } else {
+                Rect::new(0, 0, 80, 30)
+            };
+            if inspector.handle_mouse(mouse, area) {
+                self.workflow_inspector = None;
+            }
             return Ok(None);
         }
         if let Some(modal) = &mut self.modal {
@@ -470,6 +498,10 @@ impl Sidebar {
     fn move_selection(&mut self, delta: isize) {
         if self.rows.is_empty() {
             self.selected = 0;
+            return;
+        }
+        if self.selected >= self.rows.len() {
+            self.selected = if delta < 0 { self.rows.len() - 1 } else { 0 };
             return;
         }
         let len = self.rows.len() as isize;

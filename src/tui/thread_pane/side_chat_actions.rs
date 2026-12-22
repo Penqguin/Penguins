@@ -887,7 +887,7 @@ impl ThreadPane {
                 self.reopen_side_pending_request();
                 Ok(())
             }
-            Command::Model => self.open_side_model_picker(client),
+            Command::Model => self.handle_model_command(&argument, true, client),
             Command::Skills => {
                 let skills = self.skill_index.all().to_vec();
                 self.side_skill_picker_active = true;
@@ -910,7 +910,10 @@ impl ThreadPane {
         }
     }
 
-    fn open_side_model_picker(&mut self, client: &mut dyn HubClient) -> Result<(), String> {
+    pub(super) fn open_side_model_picker(
+        &mut self,
+        client: &mut dyn HubClient,
+    ) -> Result<(), String> {
         if self.models.is_empty()
             && let Ok(HubResponse::Models(models)) = client.request(HubRequest::ListModels {
                 env_id: self.env_id.clone(),

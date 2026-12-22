@@ -231,10 +231,11 @@ impl ModelPickerModal {
                     options: self.option_values[entry_idx].clone(),
                 };
                 let label = one_line(&format_model_selection(&sel, &self.entries));
+                let qualified = one_line(&entry.qualified_name());
                 let provider = one_line(&entry.provider_name);
                 let active = pos == self.selected;
                 let marker = if active { "› " } else { "  " };
-                let row = format!("{marker}{label} · {provider}");
+                let row = format!("{marker}{qualified} · {label} · {provider}");
                 let style = if active {
                     theme.selected()
                 } else {
