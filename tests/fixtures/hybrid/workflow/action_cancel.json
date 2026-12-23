@@ -1,0 +1,47 @@
+{
+  "run": {
+    "runId": "000000000000000000000000000000c3",
+    "workflow": "inert-approval",
+    "version": 1,
+    "title": "Inert gamma",
+    "status": "cancelled",
+    "detail": "fixture cancel",
+    "result": null,
+    "pauses": 0,
+    "retired": false,
+    "resumesAt": null,
+    "parentRunId": null,
+    "parentStep": null,
+    "startedAt": "2026-01-01T00:00:07.000Z",
+    "updatedAt": "2026-01-01T00:00:19.000Z",
+    "endedAt": "2026-01-01T00:00:19.000Z"
+  },
+  "steps": [
+    {
+      "name": "prepare",
+      "kind": "step",
+      "status": "completed",
+      "attempts": 1,
+      "detail": null,
+      "threadId": null,
+      "environmentId": null,
+      "result": "ready",
+      "said": null,
+      "startedAt": "2026-01-01T00:00:08.000Z",
+      "endedAt": "2026-01-01T00:00:09.000Z"
+    },
+    {
+      "name": "approve",
+      "kind": "ask",
+      "status": "failed",
+      "attempts": 1,
+      "detail": "cancelled",
+      "threadId": null,
+      "environmentId": null,
+      "result": null,
+      "said": null,
+      "startedAt": "2026-01-01T00:00:10.000Z",
+      "endedAt": "2026-01-01T00:00:20.000Z"
+    }
+  ]
+}

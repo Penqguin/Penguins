@@ -350,9 +350,39 @@ impl CommandPaletteModal {
             ),
             entry(PaletteAction::SwitchProject, "Switch project", "/project"),
             entry(
+                PaletteAction::ManageProjects,
+                "List, rename, or remove projects",
+                "/projects",
+            ),
+            entry(
                 PaletteAction::RegisterCwd,
                 "Register current directory",
                 "/add-project",
+            ),
+            entry(
+                PaletteAction::ShowWorkflows,
+                "Inspect and control workflows",
+                "/workflows",
+            ),
+            entry(
+                PaletteAction::ShowGit,
+                "Project git branches & status",
+                "/git",
+            ),
+            entry(
+                PaletteAction::ShowSettings,
+                "Local T3 status / settings",
+                "/settings",
+            ),
+            entry(
+                PaletteAction::ShowTheme,
+                "Local environment theme",
+                "/theme",
+            ),
+            entry(
+                PaletteAction::ShowUsage,
+                "Usage, limits & estimated cost",
+                "/usage",
             ),
             entry(PaletteAction::OpenShell, "Open Companion shell", "t"),
             entry(

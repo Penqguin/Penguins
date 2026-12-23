@@ -36,6 +36,7 @@ pub mod requests;
 pub mod skills;
 pub mod state;
 pub mod t3;
+pub mod t3_cli;
 pub mod theme;
 pub mod tmux;
 pub mod triage;

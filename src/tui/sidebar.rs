@@ -39,8 +39,9 @@ use std::time::{Duration, Instant};
 mod interaction;
 mod view;
 mod workflow;
+mod workflow_actions;
 
-pub use workflow::WorkflowInspector;
+pub use workflow::{WorkflowInspector, WorkflowInspectorAction};
 
 /// Sentinel stored in [`Sidebar::selected`] when selection has been explicitly cleared.
 pub(super) const NO_SELECTION: usize = usize::MAX;
@@ -156,6 +157,9 @@ pub struct Sidebar {
     pub filter_query: String,
     pub modal: Option<Modal>,
     workflow_inspector: Option<WorkflowInspector>,
+    local_workflow_actions_enabled: bool,
+    pending_workflow_action: Option<WorkflowInspectorAction>,
+    local_cli_jobs: crate::tui::thread_pane::actions::local_cli_jobs::LocalCliJobTracker,
     pub shortcuts: CompiledShortcuts,
     pub mouse_enabled: bool,
     pub theme: Theme,
@@ -185,6 +189,10 @@ impl Sidebar {
             filter_query: String::new(),
             modal: None,
             workflow_inspector: None,
+            local_workflow_actions_enabled: false,
+            pending_workflow_action: None,
+            local_cli_jobs:
+                crate::tui::thread_pane::actions::local_cli_jobs::LocalCliJobTracker::default(),
             shortcuts: config.compiled_shortcuts(),
             mouse_enabled: config.mouse,
             theme: Theme::detect(),
@@ -280,6 +288,17 @@ impl Sidebar {
     /// Returns the active read-only Workflow snapshot inspector, if open.
     pub fn inspected_workflow(&self) -> Option<&WorkflowInspector> {
         self.workflow_inspector.as_ref()
+    }
+
+    pub fn set_local_workflow_actions_enabled(&mut self, enabled: bool) {
+        self.local_workflow_actions_enabled = enabled;
+        if let Some(inspector) = &mut self.workflow_inspector {
+            inspector.set_local_actions_enabled(enabled);
+        }
+    }
+
+    pub fn take_workflow_action(&mut self) -> Option<WorkflowInspectorAction> {
+        self.pending_workflow_action.take()
     }
 
     pub(super) fn clear_filter(&mut self) {
@@ -380,6 +399,7 @@ impl Sidebar {
     pub fn apply_hub_event(&mut self, event: HubEvent) {
         match event {
             HubEvent::SidebarUpdated(snapshot) => self.apply_snapshot(snapshot),
+            HubEvent::LocalCliJobUpdated(update) => self.apply_local_cli_job_update(update),
             HubEvent::Notice(msg) | HubEvent::Error(msg) => self.set_toast(msg),
             HubEvent::Shutdown => self.should_quit = true,
             _ => {}
@@ -494,6 +514,7 @@ pub fn run_sidebar_loop(mut client: Box<dyn HubClient>, config: Config) -> Resul
     if let Err(err) = sidebar.sync_initial(client.as_mut()) {
         sidebar.set_toast(err);
     }
+    sidebar.refresh_workflow_capabilities(client.as_mut());
     if let Some(ref tp) = sidebar.tmux_pane_id {
         let _ = client.request(HubRequest::BindClientWindow {
             window_id: None,
@@ -505,6 +526,7 @@ pub fn run_sidebar_loop(mut client: Box<dyn HubClient>, config: Config) -> Resul
         if sidebar.should_quit {
             return Ok(());
         }
+        sidebar.poll_local_cli_jobs(client.as_mut());
         session
             .terminal
             .draw(|frame| sidebar.render(frame, frame.area()))
@@ -531,6 +553,9 @@ pub fn run_sidebar_loop(mut client: Box<dyn HubClient>, config: Config) -> Resul
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     if let Err(err) = sidebar.handle_key(key, client.as_mut()) {
                         sidebar.set_toast(err);
+                    }
+                    if let Some(action) = sidebar.take_workflow_action() {
+                        sidebar.open_workflow_action(action, client.as_mut());
                     }
                 }
                 Event::Mouse(mouse) => {

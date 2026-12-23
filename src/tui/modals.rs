@@ -12,14 +12,22 @@
 //!   user input questions inline above the Composer; pressing `Esc` defers the request by
 //!   its ID without clearing the Composer Draft (ADR-0003).
 
+mod desktop_tools;
 mod dialogs;
 mod list_pickers;
 mod pending_request;
+mod project_ops;
+mod usage;
+mod workflow;
 mod workspace_pickers;
 
+pub use desktop_tools::{DesktopToolKind, DesktopToolsAction, DesktopToolsModal, GitViewTab};
 pub use dialogs::{ArchiveDeleteModal, CommandPaletteModal, HelpModal, RenameThreadModal};
 pub use list_pickers::{SkillPickerModal, ThreadPickerModal};
 pub use pending_request::{PendingRequestCard, RequestCardOutcome};
+pub use project_ops::{ProjectOpsAction, ProjectOpsModal};
+pub use usage::UsageModal;
+pub use workflow::{WorkflowModal, WorkflowModalAction};
 pub use workspace_pickers::{ModelPickerModal, ProjectPickerModal, WorktreePickerModal};
 
 use crate::protocol::{AttentionState, WorkspaceTarget};
@@ -50,7 +58,13 @@ pub enum PaletteAction {
     SelectModel,
     SelectSkill,
     SwitchProject,
+    ManageProjects,
     RegisterCwd,
+    ShowWorkflows,
+    ShowGit,
+    ShowSettings,
+    ShowTheme,
+    ShowUsage,
     OpenShell,
     OpenActivitySplit,
     RenameThread,
@@ -94,6 +108,14 @@ pub enum ModalResult {
         remove_clean_worktree: bool,
     },
     Palette(PaletteAction),
+    UsageRequest {
+        kind: crate::env::local_cli::UsageKind,
+        since: Option<String>,
+        until: Option<String>,
+    },
+    ProjectOpsAction(ProjectOpsAction),
+    WorkflowAction(WorkflowModalAction),
+    DesktopToolsAction(DesktopToolsAction),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +139,7 @@ pub struct ThreadPickerItem {
     pub is_side_chat: bool,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Modal {
     ModelPicker(ModelPickerModal),
     WorktreePicker(WorktreePickerModal),
@@ -127,6 +150,10 @@ pub enum Modal {
     ArchiveDelete(ArchiveDeleteModal),
     CommandPalette(CommandPaletteModal),
     Help(HelpModal),
+    Usage(UsageModal),
+    ProjectOps(ProjectOpsModal),
+    Workflow(WorkflowModal),
+    DesktopTools(DesktopToolsModal),
 }
 
 impl Modal {
@@ -141,6 +168,10 @@ impl Modal {
             Self::ArchiveDelete(m) => m.handle_key(key),
             Self::CommandPalette(m) => m.handle_key(key),
             Self::Help(m) => m.handle_key(key),
+            Self::Usage(m) => m.handle_key(key),
+            Self::ProjectOps(m) => m.handle_key(key),
+            Self::Workflow(m) => m.handle_key(key),
+            Self::DesktopTools(m) => m.handle_key(key),
         }
     }
 
@@ -152,6 +183,18 @@ impl Modal {
             return ModalOutcome::Cancel;
         }
         if let Self::ArchiveDelete(m) = self {
+            return m.handle_mouse(mouse, popup);
+        }
+        if let Self::Usage(m) = self {
+            return m.handle_mouse(mouse, popup);
+        }
+        if let Self::ProjectOps(m) = self {
+            return m.handle_mouse(mouse, popup);
+        }
+        if let Self::Workflow(m) = self {
+            return m.handle_mouse(mouse, popup);
+        }
+        if let Self::DesktopTools(m) = self {
             return m.handle_mouse(mouse, popup);
         }
         ModalOutcome::Continue
@@ -175,6 +218,10 @@ impl Modal {
             }
             Self::CommandPalette(_) => (68, 18),
             Self::Help(_) => (74, 20),
+            Self::Usage(_) => (84, 24),
+            Self::ProjectOps(_) => (82, 22),
+            Self::Workflow(_) => (86, 24),
+            Self::DesktopTools(_) => (86, 24),
         };
         centered_rect(area, max_w, max_h)
     }
@@ -192,6 +239,10 @@ impl Modal {
             Self::ArchiveDelete(m) => m.render(popup, frame, theme),
             Self::CommandPalette(m) => m.render(popup, frame, theme),
             Self::Help(m) => m.render(popup, frame, theme),
+            Self::Usage(m) => m.render(popup, frame, theme),
+            Self::ProjectOps(m) => m.render(popup, frame, theme),
+            Self::Workflow(m) => m.render(popup, frame, theme),
+            Self::DesktopTools(m) => m.render(popup, frame, theme),
         }
     }
 }

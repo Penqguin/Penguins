@@ -6,8 +6,6 @@
 //! and `penguins t3 ...`), and internal pane/daemon subcommands (`__hub`,
 //! `__sidebar`, `__thread`) spawned inside the `penguins` tmux session.
 
-mod t3_cli;
-
 use penguins::config::Config;
 use penguins::env::local::LocalEnvironment;
 use penguins::hub::client::UnixSocketHubClient;
@@ -18,6 +16,7 @@ use penguins::protocol::{
     SidebarThreadNode,
 };
 use penguins::state::{LastWorkspaceView, WorkspaceState};
+use penguins::t3_cli;
 use penguins::terminal_text;
 use penguins::tmux::layout::{LaunchTarget, RegisteredProject, TmuxLayout, resolve_launch_target};
 use penguins::tmux::shell::posix_quote;

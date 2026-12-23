@@ -1,4 +1,5 @@
 use super::super::EnvironmentError;
+use super::super::remote::{REMOTE_TLS_DEFAULT_OPT_IN, check_remote_tls_gate};
 use super::super::rpc::RpcTracker;
 use crate::t3::ReadSession;
 use serde::Deserialize;
@@ -96,13 +97,27 @@ pub(super) fn validate_destination(
     origin: &str,
     require_loopback: bool,
 ) -> Result<SocketAddr, EnvironmentError> {
+    if let Some((raw_scheme, _)) = origin.split_once("://")
+        && !raw_scheme.is_empty()
+        && raw_scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        let lower_scheme = raw_scheme.to_ascii_lowercase();
+        if !matches!(lower_scheme.as_str(), "http" | "ws") {
+            check_remote_tls_gate(&lower_scheme, REMOTE_TLS_DEFAULT_OPT_IN)?;
+            return Err(EnvironmentError::Unsupported(format!(
+                "TLS transport (`{lower_scheme}://`) is not wired into the WebSocket dialer; refusing plaintext downgrade."
+            )));
+        }
+    }
     let parsed: tungstenite::http::Uri = origin.parse().map_err(transport)?;
-    let scheme = parsed.scheme_str().unwrap_or_default();
+    let scheme = parsed.scheme_str().unwrap_or_default().to_ascii_lowercase();
     let host = parsed
         .host()
         .ok_or_else(|| EnvironmentError::Unavailable("T3 origin has no host.".into()))?;
     let host_unbracketed = host.trim_matches(['[', ']']);
-    let ip_opt: Option<IpAddr> = if host_unbracketed == "localhost" {
+    let ip_opt: Option<IpAddr> = if host_unbracketed.eq_ignore_ascii_case("localhost") {
         Some("127.0.0.1".parse().unwrap())
     } else {
         host_unbracketed.parse().ok()
@@ -114,14 +129,15 @@ pub(super) fn validate_destination(
             "Local T3 credentials may only be sent to a loopback origin.".into(),
         ));
     }
-    if !is_loopback && matches!(scheme, "http" | "ws") {
+    if !is_loopback && matches!(scheme.as_str(), "http" | "ws") {
         return Err(EnvironmentError::Auth(
-            "Refusing to send remote bearer credentials over plaintext http/ws; use https:// or wss://.".into(),
+            "Refusing to send remote bearer credentials over plaintext http/ws; use https:// or wss:// (TLS is unavailable until a TLS backend is approved and compiled in).".into(),
         ));
     }
-    if !matches!(scheme, "http" | "ws") {
+    if !matches!(scheme.as_str(), "http" | "ws") {
+        check_remote_tls_gate(&scheme, REMOTE_TLS_DEFAULT_OPT_IN)?;
         return Err(EnvironmentError::Unsupported(format!(
-            "TLS transport (`{scheme}://`) is scheduled for Phase 3 remote Environments."
+            "TLS transport (`{scheme}://`) is not wired into the WebSocket dialer; refusing plaintext downgrade."
         )));
     }
     let ip = ip_opt.ok_or_else(|| {

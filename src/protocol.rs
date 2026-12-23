@@ -11,6 +11,8 @@
 //!   to either the session-scoped Hub daemon (`UnixSocketHubClient`) or the
 //!   direct `--no-tmux` adapter (`StandaloneHubClient`).
 
+use crate::env::capabilities::EnvironmentCapabilities;
+use crate::env::local_cli::{LocalCliJobStatus, LocalCliJobUpdate, LocalCliOperation};
 use crate::models::ContextUsage;
 use crate::requests::{Request, Response};
 use serde::{Deserialize, Serialize};
@@ -752,6 +754,22 @@ pub enum HubRequest {
         env_id: String,
         project_id: String,
     },
+    /// Submits a typed, local-only CLI operation to the Hub-owned async adapter (ADR-0016).
+    SubmitLocalCliJob {
+        env_id: String,
+        op: LocalCliOperation,
+    },
+    /// Polls a previously submitted local CLI job without blocking.
+    PollLocalCliJob {
+        env_id: String,
+        job_id: u64,
+    },
+    /// Returns cached per-Environment capabilities without spawning subprocesses.
+    GetCapabilities {
+        env_id: String,
+        #[serde(default)]
+        refresh: bool,
+    },
     Shutdown,
 }
 
@@ -801,6 +819,11 @@ pub enum HubResponse {
     },
     RequestOutcome(RequestDispatchResult),
     SendOutcome(SendDispatchResult),
+    LocalCliJobSubmitted {
+        job_id: u64,
+    },
+    LocalCliJob(LocalCliJobStatus),
+    Capabilities(EnvironmentCapabilities),
     Error(String),
 }
 
@@ -827,6 +850,7 @@ pub enum HubEvent {
     NewSideChat,
     Notice(String),
     Error(String),
+    LocalCliJobUpdated(LocalCliJobUpdate),
     Shutdown,
 }
 

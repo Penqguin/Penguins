@@ -1,4 +1,4 @@
-use penguins::commands::{Command, Intent, matching, parse};
+use penguins::commands::{Command, Intent, help, matching, parse};
 
 #[test]
 fn completion_uses_dispatch_names_and_project_availability() {
@@ -7,14 +7,20 @@ fn completion_uses_dispatch_names_and_project_availability() {
             .iter()
             .map(|entry| entry.name)
             .collect::<Vec<_>>(),
-        ["/thread", "/threads"]
+        ["/theme", "/thread", "/threads"]
     );
     assert!(matching("/thread", true)[0].command == Command::Thread);
     assert!(!matching("/thread", true)[0].runs_immediately());
     assert!(matching("/threads", true)[0].runs_immediately());
     assert_eq!(matching("/res", true)[0].command, Command::Threads);
     assert_eq!(matching("/ex", true)[0].command, Command::Quit);
-    assert!(matching("/th", false).is_empty());
+    assert_eq!(
+        matching("/th", false)
+            .iter()
+            .map(|entry| entry.name)
+            .collect::<Vec<_>>(),
+        ["/theme"]
+    );
     assert!(matching("//th", true).is_empty());
     assert!(matching("/thread 2", true).is_empty());
     assert!(matches!(parse("  //thread"), Intent::Prompt("/thread")));
@@ -48,4 +54,23 @@ fn completion_uses_dispatch_names_and_project_availability() {
     assert!(!parse("/activity").available(false));
     assert!(!parse("/activity   ").available(false));
     assert!(parse("/activity is:blocked").available(false));
+
+    let usage = matching("/usage", false);
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].command, Command::Usage);
+    assert!(usage[0].runs_immediately());
+    assert!(usage[0].has_argument());
+    assert!(usage[0].accepts(""));
+    assert!(usage[0].accepts("limits"));
+    assert!(usage[0].accepts("tokens --since 2026-12-01 --until 2026-12-22"));
+    assert!(usage[0].accepts("cost"));
+    assert!(
+        matches!(parse("/usage"), Intent::Command(entry, "") if entry.command == Command::Usage)
+    );
+    assert!(
+        matches!(parse("/usage cost --since 2026-12-01"), Intent::Command(entry, "cost --since 2026-12-01") if entry.command == Command::Usage)
+    );
+    assert!(parse("/usage").available(false));
+    assert!(parse("/usage").available(true));
+    assert!(help().contains("/usage "));
 }

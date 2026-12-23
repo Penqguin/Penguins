@@ -1,0 +1,47 @@
+{
+  "run": {
+    "runId": "000000000000000000000000000000b2",
+    "workflow": "inert-approval",
+    "version": 1,
+    "title": "Inert beta",
+    "status": "waiting",
+    "detail": "approve",
+    "result": null,
+    "pauses": 0,
+    "retired": false,
+    "resumesAt": null,
+    "parentRunId": null,
+    "parentStep": null,
+    "startedAt": "2026-01-01T00:00:03.000Z",
+    "updatedAt": "2026-01-01T00:00:06.000Z",
+    "endedAt": null
+  },
+  "steps": [
+    {
+      "name": "prepare",
+      "kind": "step",
+      "status": "completed",
+      "attempts": 1,
+      "detail": null,
+      "threadId": null,
+      "environmentId": null,
+      "result": "ready",
+      "said": null,
+      "startedAt": "2026-01-01T00:00:04.000Z",
+      "endedAt": "2026-01-01T00:00:04.000Z"
+    },
+    {
+      "name": "approve",
+      "kind": "ask",
+      "status": "running",
+      "attempts": 1,
+      "detail": null,
+      "threadId": null,
+      "environmentId": null,
+      "result": null,
+      "said": null,
+      "startedAt": "2026-01-01T00:00:05.000Z",
+      "endedAt": null
+    }
+  ]
+}

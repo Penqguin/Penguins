@@ -15,6 +15,11 @@ const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
 impl Sidebar {
     pub fn handle_key(&mut self, key: KeyEvent, client: &mut dyn HubClient) -> Result<(), String> {
         if let Some(inspector) = &self.workflow_inspector {
+            if let Some(action) = inspector.handle_action_key(key) {
+                self.pending_workflow_action = Some(action);
+                self.workflow_inspector = None;
+                return Ok(());
+            }
             if inspector.handle_key(key) {
                 self.workflow_inspector = None;
             }
@@ -24,11 +29,14 @@ impl Sidebar {
             match modal.handle_key(key) {
                 ModalOutcome::Continue => return Ok(()),
                 ModalOutcome::Cancel => {
+                    self.detach_or_clear_workflow_job();
                     self.modal = None;
                     return Ok(());
                 }
                 ModalOutcome::Submit(result) => {
-                    self.modal = None;
+                    if !matches!(result, ModalResult::WorkflowAction(_)) {
+                        self.modal = None;
+                    }
                     return self.apply_modal_result(result, client);
                 }
             }
@@ -148,8 +156,9 @@ impl Sidebar {
                     self.toggle_project_collapse(&env_id, &project_id);
                 }
                 Some(SidebarRow::Workflow(wf)) => {
-                    self.workflow_inspector =
-                        Some(WorkflowInspector::from_snapshot(wf, &self.snapshot));
+                    let mut inspector = WorkflowInspector::from_snapshot(wf, &self.snapshot);
+                    inspector.set_local_actions_enabled(self.local_workflow_actions_enabled);
+                    self.workflow_inspector = Some(inspector);
                 }
                 _ => {}
             },
@@ -340,9 +349,14 @@ impl Sidebar {
                 Rect::new(0, 0, 80, 30)
             };
             match modal.handle_mouse(mouse, area) {
-                ModalOutcome::Cancel => self.modal = None,
-                ModalOutcome::Submit(res) => {
+                ModalOutcome::Cancel => {
+                    self.detach_or_clear_workflow_job();
                     self.modal = None;
+                }
+                ModalOutcome::Submit(res) => {
+                    if !matches!(res, ModalResult::WorkflowAction(_)) {
+                        self.modal = None;
+                    }
                     self.apply_modal_result(res, client)?;
                 }
                 ModalOutcome::Continue => {}
@@ -489,6 +503,9 @@ impl Sidebar {
                     }
                 };
                 self.dispatch_action(action, client)?;
+            }
+            ModalResult::WorkflowAction(action) => {
+                self.apply_workflow_modal_action(action, client);
             }
             _ => {}
         }

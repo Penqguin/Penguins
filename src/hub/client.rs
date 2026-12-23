@@ -328,6 +328,8 @@ impl HubClient for UnixSocketHubClient {
                     | HubRequest::ListBranches { .. }
                     | HubRequest::ListProjects { .. }
                     | HubRequest::CheckShellJobs { .. }
+                    | HubRequest::PollLocalCliJob { .. }
+                    | HubRequest::GetCapabilities { .. }
             ) && self.reconnect().is_ok()
             {
                 res = self.send_and_await(req.clone());

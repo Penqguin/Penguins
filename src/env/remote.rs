@@ -34,6 +34,66 @@ use std::time::Duration;
 /// macOS Keychain generic-password service name for remote Penguins Environment tokens.
 pub const KEYCHAIN_SERVICE: &str = "penguins.remote";
 
+/// Whether a real TLS transport backend is compiled into this binary.
+///
+/// Kept `false` until a TLS dependency (candidate: `tungstenite`'s
+/// `rustls-tls-native-roots`) is explicitly approved and added to `Cargo.toml` (ADR-0016).
+pub const REMOTE_TLS_COMPILED: bool = false;
+
+/// Default opt-in state for remote TLS (`allow_remote_tls`), fail-closed to `false`.
+pub const REMOTE_TLS_DEFAULT_OPT_IN: bool = false;
+
+/// Default per-Environment opt-in state for remote writes (`allow_writes`), fail-closed to `false`.
+pub const REMOTE_WRITES_DEFAULT_OPT_IN: bool = false;
+
+/// Enforces the L6 / ADR-0016 fail-closed TLS opt-in and build-gate check for `scheme`.
+///
+/// Never downgrades to plaintext `http://`/`ws://` and never disables certificate verification.
+pub fn check_remote_tls_gate(scheme: &str, allow_remote_tls: bool) -> Result<(), EnvironmentError> {
+    let scheme_lower = scheme.trim_end_matches("://").to_ascii_lowercase();
+    if !matches!(scheme_lower.as_str(), "https" | "wss") {
+        return Err(EnvironmentError::Unsupported(format!(
+            "Unsupported origin scheme `{scheme_lower}://`; only `http://`/`ws://` (loopback only) or `https://`/`wss://` (TLS transport currently unavailable) are recognized."
+        )));
+    }
+    if !REMOTE_TLS_COMPILED {
+        let opt_in_state = if allow_remote_tls {
+            "even with `allow_remote_tls = true`"
+        } else {
+            "`allow_remote_tls` defaults to `false`"
+        };
+        return Err(EnvironmentError::Unsupported(format!(
+            "TLS transport (`{scheme_lower}://`) is unavailable ({opt_in_state}): no TLS backend is compiled into this build. Real TLS requires a separately approved dependency (candidate: tungstenite `rustls-tls-native-roots`) and ADR-0013 Phase 3 qualification; plaintext downgrade and certificate-verification bypass are disabled."
+        )));
+    }
+    if !allow_remote_tls {
+        return Err(EnvironmentError::Unsupported(format!(
+            "TLS transport (`{scheme_lower}://`) is disabled until `allow_remote_tls = true` is explicitly opted in (ADR-0016)."
+        )));
+    }
+    Ok(())
+}
+
+/// Enforces the ADR-0016 fail-closed write gate for a remote Environment.
+///
+/// Always reports `read-only` and `no local fallback` while remote writes remain disabled
+/// pending real `wss://` TLS, explicit opt-in, visible destination confirmation, and
+/// ADR-0013 Phase 3 qualification.
+pub fn check_remote_writes_gate(
+    env_id: &str,
+    operation: &str,
+    allow_writes: bool,
+) -> Result<(), EnvironmentError> {
+    let opt_in_state = if allow_writes {
+        "even with `allow_writes = true`: real `wss://` TLS, visible destination confirmation, and ADR-0013 Phase 3 qualification have not passed"
+    } else {
+        "`allow_writes` defaults to `false` until real `wss://` TLS, explicit opt-in, visible destination confirmation, and ADR-0013 Phase 3 checks pass"
+    };
+    Err(EnvironmentError::Unsupported(format!(
+        "Remote Environment `{env_id}` is read-only ({operation} is disabled; {opt_in_state} — no local fallback)."
+    )))
+}
+
 /// Credential material wrapped so accidental `Debug` formatting never exposes secret bytes.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretToken(String);
@@ -508,10 +568,13 @@ impl<E: Environment> ReadOnlyRemoteEnvironment<E> {
     }
 
     fn deny_write<T>(&self, operation: &str) -> Result<T, EnvironmentError> {
-        Err(EnvironmentError::Unsupported(format!(
-            "Remote Environment `{}` is read-only ({operation} is disabled until remote Phase 3 passes).",
-            self.env_id
-        )))
+        match check_remote_writes_gate(&self.env_id, operation, REMOTE_WRITES_DEFAULT_OPT_IN) {
+            Err(err) => Err(err),
+            Ok(()) => Err(EnvironmentError::Unsupported(format!(
+                "Remote Environment `{}` is read-only ({operation} is disabled — no local fallback).",
+                self.env_id
+            ))),
+        }
     }
 }
 
@@ -708,5 +771,9 @@ impl<E: Environment> Environment for ReadOnlyRemoteEnvironment<E> {
         self.inner
             .poll_events(timeout)
             .map_err(|e| self.sanitize_err(e))
+    }
+
+    fn revoke_connection(&mut self) {
+        self.expire_credentials();
     }
 }

@@ -176,6 +176,7 @@ fn serve(server: &HubServer, listener: &UnixListener) -> Result<(), String> {
 
         if would_block || last_env_poll.elapsed() >= ENV_POLL_INTERVAL {
             poll_environments(&server.core);
+            super::dispatch::local_cli_ops::flush_completed_local_cli_jobs(&server.core);
             last_env_poll = Instant::now();
         }
 
@@ -303,10 +304,18 @@ fn poll_environments(core: &Arc<Mutex<Core>>) {
                         }
                         EnvEvent::ConnectionChanged {
                             connected: _,
-                            message: Some(message),
-                        } => outgoing
-                            .push((OutboundTarget::AllSubscribers, HubEvent::Notice(message))),
-                        EnvEvent::ConnectionChanged { .. } => {}
+                            message,
+                        } => {
+                            if env_id == "local" {
+                                core.local_cli.invalidate_capabilities(&env_id);
+                            }
+                            if let Some(message) = message {
+                                outgoing.push((
+                                    OutboundTarget::AllSubscribers,
+                                    HubEvent::Notice(message),
+                                ));
+                            }
+                        }
                     }
                 }
             }

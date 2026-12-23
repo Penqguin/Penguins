@@ -16,6 +16,14 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
+/// Optional local-only actions emitted by [`WorkflowInspector`] when enabled by capabilities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkflowInspectorAction {
+    Show { env_id: String, run_id: String },
+    Cancel { env_id: String, run_id: String },
+    Resume { env_id: String, run_id: String },
+}
+
 /// Read-only inspection state for a single Workflow identified by `(env_id, id)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowInspector {
@@ -26,6 +34,7 @@ pub struct WorkflowInspector {
     env_is_remote: bool,
     env_connected: Option<bool>,
     removed: bool,
+    local_actions_enabled: bool,
 }
 
 impl WorkflowInspector {
@@ -38,9 +47,23 @@ impl WorkflowInspector {
             env_is_remote: false,
             env_connected: None,
             removed: false,
+            local_actions_enabled: false,
         };
         inspector.sync_snapshot(snapshot);
         inspector
+    }
+
+    /// Enables local workflow action triggers (`[d]` show, `[c]` cancel, `[R]` resume).
+    /// Remains disabled by default and is always ignored on remote or stale rows.
+    pub fn set_local_actions_enabled(&mut self, enabled: bool) {
+        self.local_actions_enabled = enabled;
+    }
+
+    pub fn can_trigger_local_actions(&self) -> bool {
+        self.local_actions_enabled
+            && self.env_id == "local"
+            && !self.env_is_remote
+            && !self.is_stale()
     }
 
     /// Refreshes inspected details from the latest snapshot by `(env_id, id)` identity.
@@ -94,6 +117,35 @@ impl WorkflowInspector {
 
     pub(super) fn popup_area(&self, area: Rect) -> Rect {
         centered_rect(area, 64, 14)
+    }
+
+    /// Handles a key while the inspector is open. Returns `Some(action)` when a capability-gated
+    /// local action is requested, or `None` otherwise (read-only no-op).
+    pub fn handle_action_key(&self, key: KeyEvent) -> Option<WorkflowInspectorAction> {
+        if !self.can_trigger_local_actions() {
+            return None;
+        }
+        let has_mod = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        if has_mod {
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('d') => Some(WorkflowInspectorAction::Show {
+                env_id: self.env_id.clone(),
+                run_id: self.workflow_id.clone(),
+            }),
+            KeyCode::Char('c') => Some(WorkflowInspectorAction::Cancel {
+                env_id: self.env_id.clone(),
+                run_id: self.workflow_id.clone(),
+            }),
+            KeyCode::Char('R') => Some(WorkflowInspectorAction::Resume {
+                env_id: self.env_id.clone(),
+                run_id: self.workflow_id.clone(),
+            }),
+            _ => None,
+        }
     }
 
     /// Handles a key while the inspector is open. Returns `true` when it should dismiss.
@@ -249,9 +301,15 @@ impl WorkflowInspector {
             ));
         }
 
-        let full_hint = "Read-only snapshot · use `penguins workflow` for CLI actions";
+        let full_hint = if self.can_trigger_local_actions() {
+            "Local actions: d show · c cancel · R resume (or /workflows)"
+        } else {
+            "Read-only snapshot · use `penguins workflow` for CLI actions"
+        };
         let hint_text = if display_width(full_hint) <= w {
             full_hint
+        } else if self.can_trigger_local_actions() {
+            "d show · c cancel · R resume"
         } else {
             "Read-only snapshot"
         };
@@ -275,12 +333,14 @@ impl WorkflowInspector {
         let lines: Vec<Line<'static>> = entries.into_iter().map(|(_, line)| line).collect();
 
         frame.render_widget(Paragraph::new(lines), body_area);
+        let footer_hint = if self.can_trigger_local_actions() {
+            "d show · c cancel · R resume · Esc close"
+        } else {
+            "Esc / Enter / q close"
+        };
         frame.render_widget(
-            Paragraph::new(truncate_to_width(
-                "Esc / Enter / q close",
-                footer_area.width as usize,
-            ))
-            .style(theme.dim()),
+            Paragraph::new(truncate_to_width(footer_hint, footer_area.width as usize))
+                .style(theme.dim()),
             footer_area,
         );
     }

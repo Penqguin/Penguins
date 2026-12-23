@@ -26,6 +26,7 @@ mod navigation;
 mod reliability;
 
 use super::socket_path;
+use crate::env::local_cli::LocalCliAdapter;
 use crate::env::{Environment, EnvironmentError};
 use crate::protocol::{EnvironmentKind, HubWireMessage};
 use crate::tmux::TmuxRunner;
@@ -67,6 +68,7 @@ pub(super) enum OutboundTarget {
     AllSidebars,
     BrowsePanes,
     SinglePane { pane_id: String },
+    Client { client_id: u64 },
     ThreadPanes { env_id: String, thread_id: String },
     AllSubscribers,
 }
@@ -88,6 +90,8 @@ pub(super) struct Core {
     pub(super) last_focused_pane_by_window: HashMap<String, String>,
     pub(super) client_windows: HashMap<u64, ClientWindowBinding>,
     pub(super) inspected_shell_jobs: HashMap<(u64, String, String), Vec<String>>,
+    pub(super) local_cli: Arc<LocalCliAdapter>,
+    pub(super) local_cli_clients: dispatch::local_cli_ops::LocalCliJobOwners,
 }
 
 /// Background Hub daemon serving Sidebar and Thread pane clients over a Unix socket.
@@ -137,6 +141,8 @@ impl HubServer {
                 last_focused_pane_by_window: HashMap::new(),
                 client_windows: HashMap::new(),
                 inspected_shell_jobs: HashMap::new(),
+                local_cli: Arc::new(LocalCliAdapter::default_from_env()),
+                local_cli_clients: dispatch::local_cli_ops::LocalCliJobOwners::default(),
             })),
             socket_path,
             stopping,
@@ -198,6 +204,14 @@ impl HubServer {
     pub fn with_sidebar_command(self, cmd: impl Into<String>) -> Self {
         if let Ok(mut core) = self.core.lock() {
             core.sidebar_command_override = Some(cmd.into());
+        }
+        self
+    }
+
+    /// Injects a shared [`LocalCliAdapter`] (for isolated fake-`t3` tests).
+    pub fn with_local_cli(self, adapter: Arc<LocalCliAdapter>) -> Self {
+        if let Ok(mut core) = self.core.lock() {
+            core.local_cli = adapter;
         }
         self
     }

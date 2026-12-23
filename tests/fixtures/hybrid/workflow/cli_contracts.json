@@ -1,0 +1,132 @@
+{
+  "cli_version": "t3 v0.1.18-nightly.20261222.6640",
+  "captured_with": "isolated temporary T3 home, 127.0.0.1 ephemeral port, --no-browser, workflowsEnabled=true, inert workflows only",
+  "cases": {
+    "list_limit2": {
+      "argv": [
+        "workflow",
+        "list",
+        "--limit",
+        "2",
+        "--json"
+      ],
+      "exit_code": 0,
+      "stdout": "[{\"runId\":\"000000000000000000000000000000d4\",\"workflow\":\"inert-pause\",\"version\":1,\"title\":\"Pause delta\",\"status\":\"paused\",\"detail\":\"check: inert transient failure\",\"result\":null,\"pauses\":1,\"retired\":false,\"resumesAt\":\"2026-01-01T00:00:24.000Z\",\"parentRunId\":null,\"parentStep\":null,\"startedAt\":\"2026-01-01T00:00:12.000Z\",\"updatedAt\":\"2026-01-01T00:00:13.000Z\",\"endedAt\":null},{\"runId\":\"000000000000000000000000000000c3\",\"workflow\":\"inert-approval\",\"version\":1,\"title\":\"Inert gamma\",\"status\":\"waiting\",\"detail\":\"approve\",\"result\":null,\"pauses\":0,\"retired\":false,\"resumesAt\":null,\"parentRunId\":null,\"parentStep\":null,\"startedAt\":\"2026-01-01T00:00:07.000Z\",\"updatedAt\":\"2026-01-01T00:00:11.000Z\",\"endedAt\":null}]",
+      "stderr": "More runs follow: pass --before 000000000000000000000000000000c3 for the next page."
+    },
+    "signal_approve": {
+      "argv": [
+        "workflow",
+        "signal",
+        "--run",
+        "000000000000000000000000000000a1",
+        "--wait",
+        "approve",
+        "--id",
+        "sig-approve-1",
+        "{\"choice\":\"Approve\"}"
+      ],
+      "exit_code": 0,
+      "stdout": "Delivered.",
+      "stderr": ""
+    },
+    "signal_duplicate": {
+      "argv": [
+        "workflow",
+        "signal",
+        "--run",
+        "000000000000000000000000000000a1",
+        "--wait",
+        "approve",
+        "--id",
+        "sig-approve-1",
+        "{\"choice\":\"Approve\"}"
+      ],
+      "exit_code": 0,
+      "stdout": "Already delivered.",
+      "stderr": ""
+    },
+    "err_show_missing": {
+      "argv": [
+        "workflow",
+        "show",
+        "00000000000000000000000000000000",
+        "--json"
+      ],
+      "exit_code": 1,
+      "stdout": "",
+      "stderr": "Workflow run 00000000000000000000000000000000 was not found."
+    },
+    "err_signal_bad_json": {
+      "argv": [
+        "workflow",
+        "signal",
+        "--run",
+        "000000000000000000000000000000a1",
+        "--wait",
+        "approve",
+        "--id",
+        "sig-bad",
+        "not-json"
+      ],
+      "exit_code": 1,
+      "stdout": "",
+      "stderr": "The value is not valid JSON."
+    },
+    "err_signal_json_flag": {
+      "argv": [
+        "workflow",
+        "signal",
+        "--run",
+        "000000000000000000000000000000a1",
+        "--wait",
+        "approve",
+        "--json",
+        "{\"choice\":\"Approve\"}"
+      ],
+      "exit_code": 1,
+      "stdout": "DESCRIPTION\n  Wake a waiting run, or answer its question.\n\nUSAGE\n  t3 workflow signal [flags] <value>\n\nARGUMENTS\n  value string    What the wait receives, as JSON. A question takes {\"choice\": ...}.\n\nFLAGS\n  --base-dir string    Explicit T3 Code data directory; runtime state is stored under userdata (equivalent to T3CODE_HOME).\n  --run string         Run id. Pass with --wait, not with --workflow and --channel.\n  --wait string        The wait's or question's name in that run.\n  --workflow string    Workflow name. Pass with --channel when the run is not known.\n  --channel string     The channel the wait opened with.\n  --id string          Names this signal: sending it again with the same id is the same signal.\n\nGLOBAL FLAGS\n  --help, -h                                                          Show help information\n  --version, -v                                                       Show version information\n  --wizard                                                            Start wizard mode for a command\n  --completions <bash|zsh|fish|powershell|sh|pwsh>                    Print shell completion script (choices: bash, zsh, fish, powershell, sh, pwsh)\n  --log-level <all|trace|debug|info|warn|warning|error|fatal|none>    Sets the minimum log level (choices: all, trace, debug, info, warn, warning, error, fatal, none)",
+      "stderr": "ERROR\n  Unrecognized flag: --json in command t3 workflow signal"
+    },
+    "err_cancel_again": {
+      "argv": [
+        "workflow",
+        "cancel",
+        "000000000000000000000000000000c3",
+        "--reason",
+        "repeat",
+        "--json"
+      ],
+      "exit_code": 0,
+      "stdout": "{\"run\":{\"runId\":\"000000000000000000000000000000c3\",\"workflow\":\"inert-approval\",\"version\":1,\"title\":\"Inert gamma\",\"status\":\"cancelled\",\"detail\":\"fixture cancel\",\"result\":null,\"pauses\":0,\"retired\":false,\"resumesAt\":null,\"parentRunId\":null,\"parentStep\":null,\"startedAt\":\"2026-01-01T00:00:07.000Z\",\"updatedAt\":\"2026-01-01T00:00:19.000Z\",\"endedAt\":\"2026-01-01T00:00:19.000Z\"},\"steps\":[{\"name\":\"prepare\",\"kind\":\"step\",\"status\":\"completed\",\"attempts\":1,\"detail\":null,\"threadId\":null,\"environmentId\":null,\"result\":\"ready\",\"said\":null,\"startedAt\":\"2026-01-01T00:00:08.000Z\",\"endedAt\":\"2026-01-01T00:00:09.000Z\"},{\"name\":\"approve\",\"kind\":\"ask\",\"status\":\"failed\",\"attempts\":1,\"detail\":\"cancelled\",\"threadId\":null,\"environmentId\":null,\"result\":null,\"said\":null,\"startedAt\":\"2026-01-01T00:00:10.000Z\",\"endedAt\":\"2026-01-01T00:00:20.000Z\"}]}",
+      "stderr": "Run 000000000000000000000000000000c3 is cancelled; nothing to cancel."
+    },
+    "err_resume_not_paused": {
+      "argv": [
+        "workflow",
+        "resume",
+        "000000000000000000000000000000a1",
+        "--json"
+      ],
+      "exit_code": 0,
+      "stdout": "{\"run\":{\"runId\":\"000000000000000000000000000000a1\",\"workflow\":\"inert-approval\",\"version\":1,\"title\":\"Inert alpha\",\"status\":\"completed\",\"detail\":null,\"result\":{\"approved\":\"alpha\"},\"pauses\":0,\"retired\":false,\"resumesAt\":null,\"parentRunId\":null,\"parentStep\":null,\"startedAt\":\"2026-01-01T00:00:00.000Z\",\"updatedAt\":\"2026-01-01T00:00:16.000Z\",\"endedAt\":\"2026-01-01T00:00:16.000Z\"},\"steps\":[{\"name\":\"prepare\",\"kind\":\"step\",\"status\":\"completed\",\"attempts\":1,\"detail\":null,\"threadId\":null,\"environmentId\":null,\"result\":\"ready\",\"said\":null,\"startedAt\":\"2026-01-01T00:00:01.000Z\",\"endedAt\":\"2026-01-01T00:00:01.000Z\"},{\"name\":\"approve\",\"kind\":\"ask\",\"status\":\"completed\",\"attempts\":1,\"detail\":null,\"threadId\":null,\"environmentId\":null,\"result\":{\"choice\":\"Approve\",\"answeredBy\":\"t3 workflow signal\",\"answeredAt\":\"2026-01-01T00:00:14.000Z\"},\"said\":null,\"startedAt\":\"2026-01-01T00:00:02.000Z\",\"endedAt\":\"2026-01-01T00:00:15.000Z\"}]}",
+      "stderr": "Run 000000000000000000000000000000a1 is completed; nothing to resume."
+    },
+    "err_withdraw_closed": {
+      "argv": [
+        "workflow",
+        "withdraw",
+        "--run",
+        "000000000000000000000000000000b2",
+        "--wait",
+        "approve",
+        "--reason",
+        "repeat",
+        "--json"
+      ],
+      "exit_code": 0,
+      "stdout": "{\"run\":{\"runId\":\"000000000000000000000000000000b2\",\"workflow\":\"inert-approval\",\"version\":1,\"title\":\"Inert beta\",\"status\":\"stopped\",\"detail\":\"not approved\",\"result\":null,\"pauses\":0,\"retired\":false,\"resumesAt\":null,\"parentRunId\":null,\"parentStep\":null,\"startedAt\":\"2026-01-01T00:00:03.000Z\",\"updatedAt\":\"2026-01-01T00:00:18.000Z\",\"endedAt\":\"2026-01-01T00:00:18.000Z\"},\"steps\":[{\"name\":\"prepare\",\"kind\":\"step\",\"status\":\"completed\",\"attempts\":1,\"detail\":null,\"threadId\":null,\"environmentId\":null,\"result\":\"ready\",\"said\":null,\"startedAt\":\"2026-01-01T00:00:04.000Z\",\"endedAt\":\"2026-01-01T00:00:04.000Z\"},{\"name\":\"approve\",\"kind\":\"ask\",\"status\":\"completed\",\"attempts\":1,\"detail\":\"withdrawn by t3 thread cli: fixture timeout\",\"threadId\":null,\"environmentId\":null,\"result\":{\"withdrawn\":{\"by\":\"t3 thread cli\",\"reason\":\"fixture timeout\"}},\"said\":null,\"startedAt\":\"2026-01-01T00:00:05.000Z\",\"endedAt\":\"2026-01-01T00:00:17.000Z\"}]}",
+      "stderr": "Run 000000000000000000000000000000b2 has no open question \"approve\"; nothing to withdraw."
+    }
+  }
+}

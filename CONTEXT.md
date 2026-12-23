@@ -63,7 +63,17 @@ The shared view of Environments, Projects, Threads, and Workflows derived from t
 _Avoid_: Job registry
 
 **CLI forwarding**
-Passing T3 Code CLI invocations directly to the installed `t3` binary instead of reimplementing version-sensitive commands inside Penguins.
+Passing user-invoked T3 Code CLI commands directly to the installed `t3` binary instead of reimplementing version-sensitive commands inside Penguins.
+
+**Background CLI adapter** *(proposed)*
+A typed, Hub-owned path shared with standalone mode for local administrative operations not yet served by live RPC. Never acts as a fallback for remote Environments or replaces direct CLI forwarding.
+_Avoid_: TUI shell-out, remote CLI fallback
+
+**Capability probe** *(proposed)*
+A lazy, cached check keyed by installed binary, data directory, and server version that verifies whether a local Environment supports an administrative operation before invoking it.
+
+**Remote write gate** *(proposed)*
+A per-Environment opt-in policy keeping remote Environments read-only until encrypted transport, visible target confirmation, and cross-Environment isolation checks pass.
 
 **Attention state**  
 The Sidebar triage state for a Thread or Workflow, ordered by priority: `Blocked`, `Failed`, `Working`, `Done` (unread), or `Idle`. Tracks `Deferred` separately per pending request ID and shows queued follow-up counts alongside the state.

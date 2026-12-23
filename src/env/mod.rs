@@ -8,7 +8,9 @@
 //!   from ambiguous transport/timeout failures (`EnvironmentError::Unconfirmed`) so
 //!   ADR-0003 request rechecks never double-dispatch.
 
+pub mod capabilities;
 pub mod local;
+pub mod local_cli;
 pub mod remote;
 pub mod rpc;
 
@@ -144,6 +146,20 @@ pub struct ShellSnapshot {
     pub workflows: Vec<WorkflowSummary>,
 }
 
+/// Fresh shell snapshot carrying reconciliation-only metadata without leaking archived
+/// threads into active UI state (`ShellSnapshot::threads`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReconcileShellSnapshot {
+    pub shell: ShellSnapshot,
+    /// `Some` only when `archivedThreads` was a valid array of valid thread records.
+    pub archived_threads: Option<Vec<ThreadShellRecord>>,
+    /// Project IDs whose raw `title` was missing, `null`, or not a string.
+    pub projects_invalid_title: Vec<String>,
+    pub projects_error: Option<String>,
+    pub threads_error: Option<String>,
+    pub archived_error: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SendResult {
     pub thread_id: String,
@@ -175,6 +191,20 @@ pub trait Environment: Send {
     fn summary(&self) -> EnvironmentSummary;
 
     fn fetch_shell(&mut self) -> Result<ShellSnapshot, EnvironmentError>;
+    /// Fetches a fresh shell snapshot preserving `archivedThreads` and raw-title facts
+    /// for project mutation reconciliation. Fails closed on `archivedThreads` by default.
+    fn fetch_shell_for_reconcile(&mut self) -> Result<ReconcileShellSnapshot, EnvironmentError> {
+        Ok(ReconcileShellSnapshot {
+            shell: self.fetch_shell()?,
+            archived_threads: None,
+            projects_invalid_title: Vec::new(),
+            projects_error: None,
+            threads_error: None,
+            archived_error: Some(
+                "Environment did not provide `archivedThreads` reconciliation data.".into(),
+            ),
+        })
+    }
     fn fetch_thread(&mut self, thread_id: &str) -> Result<ThreadSnapshotData, EnvironmentError>;
     fn pending_requests_snapshot(
         &mut self,

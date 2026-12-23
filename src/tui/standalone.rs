@@ -8,6 +8,7 @@
 //! identical to Hub mode.
 
 use crate::config::Config;
+use crate::env::local_cli::LocalCliAdapter;
 use crate::env::{
     EnvEvent, Environment, EnvironmentError, ThreadShellRecord, correlate_sent_message,
 };
@@ -24,6 +25,7 @@ use crate::tui::TerminalSession;
 use crate::tui::thread_pane::{ThreadPane, run_pane_with_session};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Adapts a single [`Environment`] into a [`HubClient`] backed by [`TriageEngine`] for `--no-tmux`.
@@ -33,6 +35,7 @@ pub struct StandaloneHubClient {
     subscribed_thread: Option<String>,
     subscribed_side_thread: Option<String>,
     pending_events: VecDeque<HubEvent>,
+    local_cli: Arc<LocalCliAdapter>,
 }
 
 impl StandaloneHubClient {
@@ -49,7 +52,53 @@ impl StandaloneHubClient {
             subscribed_thread: None,
             subscribed_side_thread: None,
             pending_events: VecDeque::new(),
+            local_cli: Arc::new(LocalCliAdapter::default_from_env()),
         }
+    }
+
+    /// Injects a shared [`LocalCliAdapter`] (for isolated tests and Hub parity).
+    pub fn with_local_cli(mut self, adapter: Arc<LocalCliAdapter>) -> Self {
+        self.local_cli = adapter;
+        self
+    }
+
+    fn resolve_trusted_local_project(
+        &mut self,
+        env_id: &str,
+        kind: EnvironmentKind,
+        pid: &str,
+    ) -> Result<crate::env::local_cli::desktop::TrustedProjectRoot, String> {
+        let shell = self
+            .env
+            .fetch_shell()
+            .map_err(|e| format!("Could not resolve registered local project `{pid}`: {e}"))?;
+        crate::env::local_cli::integration::resolve_trusted_local_project_root(
+            env_id,
+            kind,
+            pid,
+            &shell.projects,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn reconcile_standalone_project_job(
+        &mut self,
+        pending: crate::env::local_cli::PendingProjectReconcile,
+    ) {
+        let kind = self.env.summary().kind;
+        let (fresh, status) = crate::env::local_cli::integration::reconcile_project_to_status(
+            &pending.env_id,
+            kind,
+            &pending.op,
+            || self.env.fetch_shell_for_reconcile(),
+        );
+        if let Some(shell) = fresh {
+            self.triage.update_shell(&pending.env_id, shell);
+            self.pending_events
+                .push_back(HubEvent::SidebarUpdated(self.triage.sidebar_snapshot()));
+        }
+        self.local_cli
+            .finish_reconciled_job(pending.job_id, pending.env_id, status);
     }
 
     fn overlay_attention(&self, snap: &mut ThreadSnapshotData) {
@@ -674,6 +723,105 @@ impl HubClient for StandaloneHubClient {
                     reason: format!("Could not refresh Thread to reconcile send: {err}"),
                 })),
             },
+            HubRequest::SubmitLocalCliJob { env_id, op } => {
+                let kind = self.env.summary().kind;
+                if env_id != self.env.id() {
+                    return Ok(HubResponse::Error(format!("Unknown environment `{env_id}`.")));
+                }
+                if let Err(err) = LocalCliAdapter::ensure_local_allowed(&env_id, kind) {
+                    return Ok(HubResponse::Error(err.to_string()));
+                }
+                if let Err(err) = op.validate() {
+                    return Ok(HubResponse::Error(err.to_string()));
+                }
+                let res = match op {
+                    crate::env::local_cli::LocalCliOperation::Project(project_op) => {
+                        let reservation = match self.local_cli.reserve_project_dispatch(
+                            &env_id, kind, &project_op.target().project_id,
+                        ) {
+                            Ok(reservation) => reservation,
+                            Err(err) => return Ok(HubResponse::Error(err.to_string())),
+                        };
+                        let preflight = match self.env.fetch_shell() {
+                            Ok(shell) => shell,
+                            Err(err) => {
+                                return Ok(HubResponse::Error(format!(
+                                    "Could not refresh project list before mutation: {err}"
+                                )));
+                            }
+                        };
+                        self.triage.update_shell(&env_id, preflight.clone());
+                        self.pending_events
+                            .push_back(HubEvent::SidebarUpdated(self.triage.sidebar_snapshot()));
+                        if let Err(err) =
+                            project_op.validate_against_snapshot(&env_id, kind, &preflight)
+                        {
+                            return Ok(HubResponse::Error(err.to_string()));
+                        }
+                        reservation.dispatch(*project_op)
+                    }
+                    crate::env::local_cli::LocalCliOperation::Desktop {
+                        project_id: Some(pid),
+                        operation,
+                    } => {
+                        let root = match self.resolve_trusted_local_project(&env_id, kind, &pid) {
+                            Ok(root) => root,
+                            Err(err) => return Ok(HubResponse::Error(err)),
+                        };
+                        self.local_cli.submit_with_cwd(
+                            &env_id,
+                            kind,
+                            crate::env::local_cli::LocalCliOperation::Desktop {
+                                project_id: Some(pid),
+                                operation,
+                            },
+                            Some(root.path().to_path_buf()),
+                        )
+                    }
+                    crate::env::local_cli::LocalCliOperation::Git(query) => {
+                        let root = match self.resolve_trusted_local_project(
+                            &env_id,
+                            kind,
+                            query.project_id(),
+                        ) {
+                            Ok(root) => root,
+                            Err(err) => return Ok(HubResponse::Error(err)),
+                        };
+                        self.local_cli
+                            .submit_git_with_root(&env_id, kind, *query, root)
+                    }
+                    other => self.local_cli.submit(&env_id, kind, other),
+                };
+                match res {
+                    Ok(job_id) => Ok(HubResponse::LocalCliJobSubmitted { job_id }),
+                    Err(err) => Ok(HubResponse::Error(err.to_string())),
+                }
+            }
+            HubRequest::PollLocalCliJob { env_id, job_id } => {
+                let kind = self.env.summary().kind;
+                if env_id != self.env.id() {
+                    return Ok(HubResponse::Error(format!("Unknown environment `{env_id}`.")));
+                }
+                if let Some(pending) = self.local_cli.take_pending_project_reconcile(job_id) {
+                    self.reconcile_standalone_project_job(pending);
+                }
+                match self.local_cli.poll(&env_id, kind, job_id) {
+                    Ok(status) => Ok(HubResponse::LocalCliJob(status)),
+                    Err(err) => Ok(HubResponse::Error(err.to_string())),
+                }
+            }
+            HubRequest::GetCapabilities { env_id, refresh } => {
+                let kind = self.env.summary().kind;
+                if env_id != self.env.id() {
+                    return Ok(HubResponse::Error(format!("Unknown environment `{env_id}`.")));
+                }
+                if refresh && kind == EnvironmentKind::Local && env_id == "local" {
+                    self.local_cli.invalidate_capabilities(&env_id);
+                }
+                Ok(HubResponse::Capabilities(
+                    self.local_cli.cached_capabilities(&env_id, kind),
+                ))
+            }
             HubRequest::Shutdown => {
                 self.pending_events.push_back(HubEvent::Shutdown);
                 Ok(HubResponse::Ok)
@@ -682,6 +830,15 @@ impl HubClient for StandaloneHubClient {
     }
 
     fn poll_event(&mut self, timeout: Duration) -> Result<Option<HubEvent>, String> {
+        for pending in self.local_cli.take_all_pending_project_reconciles() {
+            self.reconcile_standalone_project_job(pending);
+        }
+        for update in self.local_cli.drain_completed() {
+            if update.env_id == self.env.id() {
+                self.pending_events
+                    .push_back(HubEvent::LocalCliJobUpdated(update));
+            }
+        }
         if let Some(ev) = self.pending_events.pop_front() {
             return Ok(Some(ev));
         }
@@ -716,102 +873,23 @@ impl HubClient for StandaloneHubClient {
                     self.pending_events
                         .push_back(HubEvent::SidebarUpdated(self.triage.sidebar_snapshot()));
                 }
-                EnvEvent::ConnectionChanged {
-                    connected,
-                    message: Some(msg),
-                } => {
-                    if connected {
-                        self.pending_events.push_back(HubEvent::Notice(msg));
-                    } else {
-                        self.pending_events.push_back(HubEvent::Error(msg));
+                EnvEvent::ConnectionChanged { connected, message } => {
+                    if env_id == "local" {
+                        self.local_cli.invalidate_capabilities(&env_id);
+                    }
+                    if let Some(msg) = message {
+                        self.pending_events.push_back(if connected {
+                            HubEvent::Notice(msg)
+                        } else {
+                            HubEvent::Error(msg)
+                        });
                     }
                 }
-                EnvEvent::ConnectionChanged { .. } => {}
             }
         }
         Ok(self.pending_events.pop_front())
     }
 }
 
-/// Runs a single alt-screen [`ThreadPane`] directly against `env` without Hub or tmux (`--no-tmux`).
-///
-/// Plain launch always opens a fresh New chat; only explicit `resume == true` restores the
-/// previous workspace view (`docs/plan/chat-navigation.md`).
-pub fn run_standalone(
-    env: Box<dyn Environment>,
-    config: Config,
-    project_root: Option<String>,
-    resume: bool,
-) -> Result<(), String> {
-    let env_id = env.id().to_owned();
-    let mut client = StandaloneHubClient::new(env);
-    let projects = match client.request(HubRequest::ListProjects {
-        env_id: env_id.clone(),
-    }) {
-        Ok(HubResponse::Projects(p)) => p,
-        _ => Vec::new(),
-    };
-
-    let registered: Vec<RegisteredProject> = projects
-        .iter()
-        .map(|p| RegisteredProject {
-            id: p.id.clone(),
-            root: PathBuf::from(&p.workspace_root),
-        })
-        .collect();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let target = resolve_launch_target(&cwd, project_root.as_deref(), resume, &registered);
-    let saved_state = WorkspaceState::load_default();
-    let scope = WorkspaceState::standalone_scope_key();
-    let saved_view = resume
-        .then(|| saved_state.last_workspace_for_scope(scope))
-        .flatten()
-        .filter(|last| last.env_id.is_empty() || last.env_id == env_id);
-    let chosen_project = if let Some(last) = saved_view
-        && let Some(pid) = &last.project_id
-    {
-        projects
-            .iter()
-            .find(|p| p.id == *pid)
-            .or_else(|| projects.first())
-    } else {
-        match target {
-            LaunchTarget::Project(pid) => projects.iter().find(|p| p.id == pid),
-            LaunchTarget::Resume => projects.first(),
-        }
-    };
-
-    let project_id = chosen_project.map(|p| p.id.clone());
-    // Validate saved thread_id against live threads so stale/deleted targets fall back cleanly.
-    let thread_id = if let Some(last) = saved_view {
-        last.thread_id
-            .as_deref()
-            .filter(|tid| {
-                projects.iter().any(|p| {
-                    p.threads
-                        .iter()
-                        .any(|t| t.meta.thread_id == *tid && t.meta.is_top_level())
-                })
-            })
-            .map(str::to_owned)
-    } else {
-        None
-    };
-
-    let mut pane = ThreadPane::new("standalone".into(), env_id, thread_id, project_id, &config);
-    pane.standalone_mode = true;
-    pane.workspace_scope = Some(scope.to_owned());
-    if let Some(proj) = chosen_project {
-        pane.project_root = proj.workspace_root.clone();
-    } else if let Some(root) = project_root {
-        pane.project_root = root;
-    }
-
-    if let Err(err) = pane.sync_initial(&mut client) {
-        pane.set_toast(err);
-    }
-
-    let mut session =
-        TerminalSession::enter(config.mouse).map_err(|e| format!("terminal init failed: {e}"))?;
-    run_pane_with_session(&mut session, &mut pane, &mut client)
-}
+mod launch;
+pub use launch::run_standalone;

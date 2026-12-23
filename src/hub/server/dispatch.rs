@@ -1,3 +1,4 @@
+pub(super) mod local_cli_ops;
 mod thread_ops;
 
 use super::ipc::{
@@ -275,6 +276,15 @@ pub(super) fn handle_request(
             client_message_id,
             text,
         } => reconcile_send(&mut core, env_id, thread_id, client_message_id, text),
+        HubRequest::SubmitLocalCliJob { env_id, op } => {
+            local_cli_ops::submit_local_cli_job(client_id, &mut core, env_id, op, &mut outgoing)
+        }
+        HubRequest::PollLocalCliJob { env_id, job_id } => {
+            local_cli_ops::poll_local_cli_job(client_id, &mut core, &env_id, job_id, &mut outgoing)
+        }
+        HubRequest::GetCapabilities { env_id, refresh } => {
+            local_cli_ops::get_capabilities(&core, &env_id, refresh)
+        }
         HubRequest::Shutdown => {
             core.stopping.store(true, Ordering::Relaxed);
             HubResponse::Ok

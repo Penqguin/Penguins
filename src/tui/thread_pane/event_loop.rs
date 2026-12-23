@@ -53,6 +53,7 @@ pub(crate) fn run_pane_with_session(
             }
         }
         pane.flush_debounced_save_if_due();
+        pane.poll_local_cli_jobs(client);
         if pane.mouse_enabled != prev_mouse {
             let _ = session.set_mouse(pane.mouse_enabled);
             prev_mouse = pane.mouse_enabled;

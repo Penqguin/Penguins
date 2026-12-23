@@ -107,6 +107,10 @@ impl ThreadPane {
         // Forward all keys directly to an active modal or workflow inspector inside the overlay.
         if overlay.modal.is_some() || overlay.inspected_workflow().is_some() {
             let res = overlay.handle_key(key, client);
+            if let Some(action) = overlay.take_workflow_action() {
+                self.left_sidebar_overlay = None;
+                return self.handle_workflow_inspector_action(action, client);
+            }
             if overlay.should_quit {
                 self.left_sidebar_overlay = None;
             }
@@ -169,6 +173,20 @@ impl ThreadPane {
             };
             self.left_sidebar_overlay = None;
             return self.switch_thread(env_id, None, pid, client);
+        }
+        // Resolve capabilities only when opening a local workflow inspector.
+        // Remote inspection and ordinary sidebar browsing require no CLI work.
+        if key.code == KeyCode::Enter
+            && !has_mod
+            && !overlay.filter_active
+            && matches!(overlay.selected_row(), Some(SidebarRow::Workflow(wf)) if wf.env_id == "local")
+        {
+            let caps = self.local_cli_jobs.resolve_capabilities(
+                "local",
+                client,
+                std::time::Instant::now(),
+            );
+            overlay.apply_local_workflow_caps(&caps);
         }
         let res = overlay.handle_key(key, client);
         if overlay.should_quit {

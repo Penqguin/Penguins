@@ -4,7 +4,9 @@ use crate::protocol::{
     AttentionState, HubClient, HubRequest, HubResponse, SidebarAction, SidebarToggleMode,
     ThreadCommand,
 };
-use crate::tui::modals::{CommandPaletteModal, Modal, ModalOutcome, RequestCardOutcome};
+use crate::tui::modals::{
+    CommandPaletteModal, Modal, ModalOutcome, ModalResult, RequestCardOutcome,
+};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -63,11 +65,21 @@ impl ThreadPane {
                     self.side_model_picker_active = false;
                     self.side_skill_picker_active = false;
                     self.side_palette_active = false;
+                    self.detach_or_clear_active_job();
+                    self.pending_signal_lookup = None;
                     self.modal = None;
                     return Ok(());
                 }
                 ModalOutcome::Submit(result) => {
-                    self.modal = None;
+                    if !matches!(
+                        result,
+                        ModalResult::UsageRequest { .. }
+                            | ModalResult::ProjectOpsAction(_)
+                            | ModalResult::WorkflowAction(_)
+                            | ModalResult::DesktopToolsAction(_)
+                    ) {
+                        self.modal = None;
+                    }
                     return self.apply_modal_result(result, client);
                 }
             }
@@ -421,10 +433,20 @@ impl ThreadPane {
                     self.side_model_picker_active = false;
                     self.side_skill_picker_active = false;
                     self.side_palette_active = false;
+                    self.detach_or_clear_active_job();
+                    self.pending_signal_lookup = None;
                     self.modal = None;
                 }
                 ModalOutcome::Submit(res) => {
-                    self.modal = None;
+                    if !matches!(
+                        res,
+                        ModalResult::UsageRequest { .. }
+                            | ModalResult::ProjectOpsAction(_)
+                            | ModalResult::WorkflowAction(_)
+                            | ModalResult::DesktopToolsAction(_)
+                    ) {
+                        self.modal = None;
+                    }
                     self.apply_modal_result(res, client)?;
                 }
                 ModalOutcome::Continue => {}

@@ -30,7 +30,10 @@ mod exchange;
 mod transport;
 
 use super::rpc::{RpcFrame, RpcTracker};
-use super::{EnvEvent, Environment, EnvironmentError, ProjectRecord, SendResult, ShellSnapshot};
+use super::{
+    EnvEvent, Environment, EnvironmentError, ProjectRecord, ReconcileShellSnapshot, SendResult,
+    ShellSnapshot,
+};
 use crate::models::{catalog_entries, default_selection};
 use crate::protocol::*;
 use crate::requests::{RequestSnapshot, Requests};
@@ -341,6 +344,13 @@ impl Environment for LocalEnvironment {
         let frame =
             self.subscribe_and_read_snapshot(Some(SHELL_SUB_KEY), shell_subscription(), false)?;
         decode::parse_shell(&self.id, &frame)
+    }
+
+    fn fetch_shell_for_reconcile(&mut self) -> Result<ReconcileShellSnapshot, EnvironmentError> {
+        self.shell_subscribed = true;
+        let frame =
+            self.subscribe_and_read_snapshot(Some(SHELL_SUB_KEY), shell_subscription(), false)?;
+        decode::parse_shell_for_reconcile(&self.id, &frame)
     }
 
     fn fetch_thread(&mut self, thread_id: &str) -> Result<ThreadSnapshotData, EnvironmentError> {

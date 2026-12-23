@@ -1,4 +1,6 @@
-use super::super::{EnvironmentError, ProjectRecord, ShellSnapshot, ThreadShellRecord};
+use super::super::{
+    EnvironmentError, ProjectRecord, ReconcileShellSnapshot, ShellSnapshot, ThreadShellRecord,
+};
 use crate::models::ContextUsage;
 use crate::one_line;
 use crate::protocol::*;
@@ -136,6 +138,10 @@ pub(super) fn classify_rpc_exit(exit: &Value) -> Result<(), EnvironmentError> {
     }
 }
 
+fn is_valid_id(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 pub(super) fn value_to_project(v: &Value) -> Option<ProjectRecord> {
     Some(ProjectRecord {
         id: v["id"].as_str()?.into(),
@@ -143,6 +149,55 @@ pub(super) fn value_to_project(v: &Value) -> Option<ProjectRecord> {
         workspace_root: v["workspaceRoot"].as_str()?.into(),
         archived: v["archivedAt"].is_string(),
     })
+}
+
+fn value_to_project_reconcile(v: &Value, idx: usize) -> Result<(ProjectRecord, bool), String> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| format!("Shell snapshot project record at index {idx} is not an object."))?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_id(s))
+        .ok_or_else(|| {
+            format!("Shell snapshot project record at index {idx} is missing a valid `id`.")
+        })?;
+    let workspace_root = obj
+        .get("workspaceRoot")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "Shell snapshot project record at index {idx} is missing a valid `workspaceRoot`."
+            )
+        })?;
+    let (title, invalid_title) = match obj.get("title") {
+        Some(Value::String(s)) => (s.as_str(), false),
+        None | Some(Value::Null) => ("Project", true),
+        Some(_) => {
+            return Err(format!(
+                "Shell snapshot project record at index {idx} has a non-string `title`."
+            ));
+        }
+    };
+    let archived = match obj.get("archivedAt") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(_)) => true,
+        Some(_) => {
+            return Err(format!(
+                "Shell snapshot project record at index {idx} has an invalid `archivedAt`."
+            ));
+        }
+    };
+    Ok((
+        ProjectRecord {
+            id: id.into(),
+            title: title.into(),
+            workspace_root: workspace_root.into(),
+            archived,
+        },
+        invalid_title,
+    ))
 }
 
 pub(super) fn parse_shell_thread(env_id: &str, v: &Value) -> ThreadShellRecord {
@@ -169,8 +224,81 @@ pub(super) fn parse_shell_thread(env_id: &str, v: &Value) -> ThreadShellRecord {
     }
 }
 
+fn parse_shell_thread_strict(
+    env_id: &str,
+    v: &Value,
+    idx: usize,
+    field: &str,
+) -> Result<ThreadShellRecord, String> {
+    let obj = v.as_object().ok_or_else(|| {
+        format!("Shell snapshot `{field}` contains a malformed thread record at index {idx}.")
+    })?;
+    let has_valid_id = match obj.get("id") {
+        Some(Value::String(s)) if is_valid_id(s) => true,
+        None | Some(Value::Null) => matches!(
+            obj.get("threadId"),
+            Some(Value::String(s)) if is_valid_id(s)
+        ),
+        Some(_) => {
+            return Err(format!(
+                "Shell snapshot `{field}` record at index {idx} has an invalid `id`."
+            ));
+        }
+    };
+    if !has_valid_id {
+        return Err(format!(
+            "Shell snapshot `{field}` record at index {idx} is missing a valid `id` or `threadId`."
+        ));
+    }
+    if !matches!(
+        obj.get("projectId"),
+        Some(Value::String(s)) if is_valid_id(s)
+    ) {
+        return Err(format!(
+            "Shell snapshot `{field}` record at index {idx} is missing a valid `projectId`."
+        ));
+    }
+    Ok(parse_shell_thread(env_id, v))
+}
+
+fn parse_shell_threads_array(
+    env_id: &str,
+    parent: &Value,
+    field: &str,
+) -> (Vec<ThreadShellRecord>, Option<String>) {
+    let Some(raw) = parent.get(field).and_then(Value::as_array) else {
+        return (
+            Vec::new(),
+            Some(format!(
+                "Shell snapshot is missing a valid `{field}` array."
+            )),
+        );
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    let mut err = None;
+    for (idx, v) in raw.iter().enumerate() {
+        match parse_shell_thread_strict(env_id, v, idx, field) {
+            Ok(rec) => out.push(rec),
+            Err(msg) => {
+                err.get_or_insert(msg);
+            }
+        }
+    }
+    (out, err)
+}
+
+fn parse_workflows(p: &Value) -> Vec<WorkflowSummary> {
+    p["workflows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .collect()
+}
+
 pub(super) fn parse_shell(env_id: &str, frame: &Value) -> Result<ShellSnapshot, EnvironmentError> {
     // T3 v0.1.14 `OrchestrationV2ShellStreamItem` uses `snapshot`; accept `projection` for compatibility.
+    // Preserves normal loads and keeps `archivedThreads` out of active `threads`.
     let p = if frame["snapshot"].is_object() {
         &frame["snapshot"]
     } else {
@@ -181,23 +309,89 @@ pub(super) fn parse_shell(env_id: &str, frame: &Value) -> Result<ShellSnapshot, 
         .into_iter()
         .flatten()
         .filter_map(value_to_project)
-        .collect::<Vec<_>>();
+        .collect();
     let threads = p["threads"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|v| parse_shell_thread(env_id, v))
         .collect();
-    let workflows = p["workflows"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| serde_json::from_value(v.clone()).ok())
-        .collect();
     Ok(ShellSnapshot {
         projects,
         threads,
-        workflows,
+        workflows: parse_workflows(p),
+    })
+}
+
+pub(super) fn parse_shell_for_reconcile(
+    env_id: &str,
+    frame: &Value,
+) -> Result<ReconcileShellSnapshot, EnvironmentError> {
+    let p = match frame.get("snapshot") {
+        Some(v) if v.is_object() => v,
+        None | Some(Value::Null) => match frame.get("projection") {
+            Some(v) if v.is_object() => v,
+            _ => {
+                return Err(EnvironmentError::Unconfirmed(
+                    "Shell snapshot is missing a valid `snapshot` or `projection` object.".into(),
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(EnvironmentError::Unconfirmed(
+                "Shell snapshot `snapshot` field is not an object.".into(),
+            ));
+        }
+    };
+    let mut projects = Vec::new();
+    let mut projects_invalid_title = Vec::new();
+    let mut projects_error = None;
+    match p.get("projects").and_then(Value::as_array) {
+        Some(raw) => {
+            for (idx, v) in raw.iter().enumerate() {
+                match value_to_project_reconcile(v, idx) {
+                    Ok((proj, invalid_title)) => {
+                        if invalid_title {
+                            projects_invalid_title.push(proj.id.clone());
+                        }
+                        projects.push(proj);
+                    }
+                    Err(msg) => {
+                        if let Some(id) = v
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| is_valid_id(s))
+                            && !projects_invalid_title.iter().any(|existing| existing == id)
+                        {
+                            projects_invalid_title.push(id.to_owned());
+                        }
+                        projects_error.get_or_insert(msg);
+                    }
+                }
+            }
+        }
+        None => {
+            projects_error = Some("Shell snapshot is missing a valid `projects` array.".into());
+        }
+    }
+    let (threads, threads_error) = parse_shell_threads_array(env_id, p, "threads");
+    let (archived_vec, archived_error) = parse_shell_threads_array(env_id, p, "archivedThreads");
+    let archived_threads = if archived_error.is_none() {
+        Some(archived_vec)
+    } else {
+        None
+    };
+    Ok(ReconcileShellSnapshot {
+        shell: ShellSnapshot {
+            projects,
+            threads,
+            workflows: parse_workflows(p),
+        },
+        archived_threads,
+        projects_invalid_title,
+        projects_error,
+        threads_error,
+        archived_error,
     })
 }
 
@@ -432,4 +626,118 @@ pub(super) fn parse_skill_with_scope(value: &Value, default_scope: &str) -> Opti
         scope: one_line(value["scope"].as_str().unwrap_or(default_scope)),
         path: value["path"].as_str().unwrap_or_default().into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_shell_reconcile_flags_incomplete_archived_and_invalid_titles() {
+        for frame in [json!({}), json!({ "snapshot": "bad" })] {
+            assert!(matches!(
+                parse_shell_for_reconcile("local", &frame),
+                Err(EnvironmentError::Unconfirmed(_))
+            ));
+        }
+        // Missing/non-array/malformed projects set projects_error.
+        for frame in [
+            json!({ "snapshot": { "threads": [], "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": "bad", "threads": [], "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": [{ "id": "p1" }], "threads": [], "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": [{ "id": " p1 ", "workspaceRoot": "/w" }], "threads": [], "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": [{ "id": "p1", "workspaceRoot": "/w", "archivedAt": true }], "threads": [], "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": [{ "id": "p1", "workspaceRoot": "/w", "title": 42 }], "threads": [], "archivedThreads": [] } }),
+        ] {
+            let snap = parse_shell_for_reconcile("local", &frame).unwrap();
+            assert!(
+                snap.projects_error.is_some(),
+                "expected projects_error for {frame}"
+            );
+        }
+        // Missing/non-array/malformed threads set threads_error.
+        for frame in [
+            json!({ "snapshot": { "projects": [], "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": [], "threads": {}, "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": [], "threads": [{ "id": "t1" }], "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": [], "threads": [{ "id": "", "projectId": "p1" }], "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": [], "threads": [{ "id": "t1", "projectId": "" }], "archivedThreads": [] } }),
+            json!({ "snapshot": { "projects": [], "threads": [{ "id": 123, "projectId": "p1" }], "archivedThreads": [] } }),
+        ] {
+            let snap = parse_shell_for_reconcile("local", &frame).unwrap();
+            assert!(
+                snap.threads_error.is_some(),
+                "expected threads_error for {frame}"
+            );
+        }
+        // Missing/null/non-array/malformed archivedThreads clear archived_threads & set archived_error.
+        for frame in [
+            json!({ "snapshot": { "projects": [], "threads": [] } }),
+            json!({ "snapshot": { "projects": [], "threads": [], "archivedThreads": null } }),
+            json!({ "snapshot": { "projects": [], "threads": [], "archivedThreads": {} } }),
+            json!({ "snapshot": { "projects": [], "threads": [], "archivedThreads": ["bad"] } }),
+            json!({ "snapshot": { "projects": [], "threads": [], "archivedThreads": [{ "id": "a1" }] } }),
+            json!({ "snapshot": { "projects": [], "threads": [], "archivedThreads": [{ "id": "", "projectId": "p1" }] } }),
+            json!({ "snapshot": { "projects": [], "threads": [], "archivedThreads": [{ "id": "a1", "projectId": 99 }] } }),
+        ] {
+            let snap = parse_shell_for_reconcile("local", &frame).unwrap();
+            assert!(
+                snap.archived_threads.is_none(),
+                "expected archived_threads=None for {frame}"
+            );
+            assert!(
+                snap.archived_error.is_some(),
+                "expected archived_error for {frame}"
+            );
+        }
+        // Missing/null title defaults to "Project" in shell but is flagged in projects_invalid_title.
+        let missing_title = json!({
+            "snapshot": {
+                "projects": [
+                    { "id": "p1", "workspaceRoot": "/w1" },
+                    { "id": "p2", "title": null, "workspaceRoot": "/w2" },
+                    { "id": "p3", "title": "Project", "workspaceRoot": "/w3" }
+                ],
+                "threads": [{ "id": "t1", "projectId": "p1" }],
+                "archivedThreads": [{ "threadId": "a1", "projectId": "p2" }]
+            }
+        });
+        let snap = parse_shell_for_reconcile("local", &missing_title).unwrap();
+        assert!(snap.projects_error.is_none());
+        assert!(snap.threads_error.is_none());
+        assert!(snap.archived_error.is_none());
+        assert_eq!(snap.projects_invalid_title, vec!["p1", "p2"]);
+        assert_eq!(snap.shell.projects[0].title, "Project");
+        assert_eq!(snap.shell.projects[2].title, "Project");
+        assert_eq!(snap.shell.threads.len(), 1);
+        assert_eq!(snap.shell.threads[0].meta.thread_id, "t1");
+        assert_eq!(snap.archived_threads.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            snap.archived_threads.as_ref().unwrap()[0].meta.thread_id,
+            "a1"
+        );
+    }
+
+    #[test]
+    fn parse_shell_preserves_normal_loads_and_excludes_archived_threads() {
+        let frame = json!({
+            "projection": {
+                "projects": [
+                    { "id": "p1", "workspaceRoot": "/repo", "archivedAt": null },
+                    { "id": "dropped-missing-root" }
+                ],
+                "threads": [{ "threadId": "t1", "projectId": "p1" }],
+                "archivedThreads": [{ "id": "a1", "projectId": "p1" }],
+                "workflows": [{ "bad": true }]
+            }
+        });
+        let snap = parse_shell("local", &frame).unwrap();
+        assert_eq!(snap.projects.len(), 1);
+        assert_eq!(snap.projects[0].title, "Project");
+        assert!(!snap.projects[0].archived);
+        assert_eq!(snap.threads.len(), 1);
+        assert_eq!(snap.threads[0].meta.thread_id, "t1");
+        assert!(snap.workflows.is_empty());
+    }
 }

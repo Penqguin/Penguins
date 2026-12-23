@@ -1,0 +1,52 @@
+{
+  "run": {
+    "runId": "000000000000000000000000000000b2",
+    "workflow": "inert-approval",
+    "version": 1,
+    "title": "Inert beta",
+    "status": "stopped",
+    "detail": "not approved",
+    "result": null,
+    "pauses": 0,
+    "retired": false,
+    "resumesAt": null,
+    "parentRunId": null,
+    "parentStep": null,
+    "startedAt": "2026-01-01T00:00:03.000Z",
+    "updatedAt": "2026-01-01T00:00:18.000Z",
+    "endedAt": "2026-01-01T00:00:18.000Z"
+  },
+  "steps": [
+    {
+      "name": "prepare",
+      "kind": "step",
+      "status": "completed",
+      "attempts": 1,
+      "detail": null,
+      "threadId": null,
+      "environmentId": null,
+      "result": "ready",
+      "said": null,
+      "startedAt": "2026-01-01T00:00:04.000Z",
+      "endedAt": "2026-01-01T00:00:04.000Z"
+    },
+    {
+      "name": "approve",
+      "kind": "ask",
+      "status": "completed",
+      "attempts": 1,
+      "detail": "withdrawn by t3 thread cli: fixture timeout",
+      "threadId": null,
+      "environmentId": null,
+      "result": {
+        "withdrawn": {
+          "by": "t3 thread cli",
+          "reason": "fixture timeout"
+        }
+      },
+      "said": null,
+      "startedAt": "2026-01-01T00:00:05.000Z",
+      "endedAt": "2026-01-01T00:00:17.000Z"
+    }
+  ]
+}

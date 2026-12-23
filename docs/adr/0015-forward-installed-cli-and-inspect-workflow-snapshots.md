@@ -4,6 +4,8 @@ status: accepted
 
 # Forward the installed T3 CLI and inspect Workflow snapshots read-only
 
+> **Note:** When proposed [ADR-0016](./0016-capability-aware-local-cli-adapter.md) is accepted and implemented, it will narrowly supersede items 2 and 3 below to permit a Hub-owned, capability-aware background CLI adapter for local administrative operations only (never remote fallback). Direct `exec` CLI forwarding (item 1), live `Environment` RPC, and read-only triage snapshot inspection remain unchanged and shipped today.
+
 Penguins keeps interactive TUI reads, live subscriptions, and mutations behind its `Environment` RPC abstraction (`docs/adr/0006-environment-rpc-abstraction.md`), which targets pinned T3 Code RPC schemas (v0.1.14 with v0.1.13 compatibility paths). Meanwhile, users invoke Penguins alongside newer installed `t3` binaries (for example `t3 v0.1.18-nightly.20261222.6640`, exposing 25 native subcommands) and expect CLI parity without breakage from protocol version drift.
 
 ## Decision

@@ -15,7 +15,12 @@ use crate::tui::modals::{
     SkillPickerModal, WorktreePickerModal,
 };
 
+pub(in crate::tui) mod local_cli_jobs;
+pub(super) mod parity;
+pub(super) mod parity_desktop;
+mod parity_parse;
 mod slash_selection;
+mod usage_ops;
 
 impl ThreadPane {
     pub(super) fn handle_composer_action(
@@ -241,6 +246,13 @@ impl ThreadPane {
                 }))?;
                 self.set_toast("Registered current directory");
             }
+            Command::Projects => self.handle_projects_command(&argument, client)?,
+            Command::Workflows => self.handle_workflows_command(&argument, client)?,
+            Command::Git => self.handle_git_command(&argument, client)?,
+            Command::Browser => self.handle_browser_command(&argument, client)?,
+            Command::Settings => self.handle_settings_command(&argument, client)?,
+            Command::Theme => self.handle_theme_command(&argument, client)?,
+            Command::Usage => self.handle_usage_command(&argument, client)?,
             Command::Model => self.handle_model_command(&argument, false, client)?,
             Command::Skills => {
                 let skills = self.skill_index.all().to_vec();
@@ -255,6 +267,7 @@ impl ThreadPane {
             }
             Command::Requests => self.reopen_pending_request(),
             Command::Refresh => {
+                self.local_cli_jobs.invalidate_capabilities(&self.env_id);
                 let _ = self.refresh(client);
                 self.set_toast("Refreshed transcript");
             }
@@ -483,6 +496,18 @@ impl ThreadPane {
                 }
             }
             ModalResult::Palette(action) => self.apply_palette_action(action, client)?,
+            ModalResult::UsageRequest { kind, since, until } => {
+                self.submit_usage_request(kind, since, until, client);
+            }
+            ModalResult::ProjectOpsAction(action) => {
+                self.apply_project_ops_action(action, client)?;
+            }
+            ModalResult::WorkflowAction(action) => {
+                self.apply_workflow_modal_action(action, client)?;
+            }
+            ModalResult::DesktopToolsAction(action) => {
+                self.apply_desktop_tools_action(action, client)?;
+            }
         }
         Ok(())
     }
@@ -605,8 +630,26 @@ impl ThreadPane {
                 self.handle_slash_command(Command::Skills, String::new(), client)
             }
             PaletteAction::SwitchProject => self.open_project_picker(client),
+            PaletteAction::ManageProjects => {
+                self.handle_slash_command(Command::Projects, String::new(), client)
+            }
             PaletteAction::RegisterCwd => {
                 self.handle_slash_command(Command::AddProject, String::new(), client)
+            }
+            PaletteAction::ShowWorkflows => {
+                self.handle_slash_command(Command::Workflows, String::new(), client)
+            }
+            PaletteAction::ShowGit => {
+                self.handle_slash_command(Command::Git, String::new(), client)
+            }
+            PaletteAction::ShowSettings => {
+                self.handle_slash_command(Command::Settings, String::new(), client)
+            }
+            PaletteAction::ShowTheme => {
+                self.handle_slash_command(Command::Theme, String::new(), client)
+            }
+            PaletteAction::ShowUsage => {
+                self.handle_slash_command(Command::Usage, String::new(), client)
             }
             PaletteAction::OpenShell => {
                 if let Some(tid) = self.thread_id.clone() {

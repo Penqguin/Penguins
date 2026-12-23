@@ -180,6 +180,7 @@ fn unregister_subscriber(client_id: u64, core: &Arc<Mutex<Core>>) {
     core.client_windows.remove(&client_id);
     core.inspected_shell_jobs
         .retain(|(cid, _, _), _| *cid != client_id);
+    super::dispatch::local_cli_ops::remove_client(&mut core, client_id);
 }
 
 pub(super) fn register_subscriber(
@@ -238,6 +239,7 @@ pub(super) fn send_to_targets(core: &mut Core, items: &[(OutboundTarget, HubEven
                         ..
                     },
                 ) => sub_pane_id == pane_id,
+                (OutboundTarget::Client { client_id }, _) => sub.id == *client_id,
                 (
                     OutboundTarget::ThreadPanes { env_id, thread_id },
                     SubscriberRole::ThreadPane {

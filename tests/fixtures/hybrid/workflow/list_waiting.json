@@ -1,0 +1,53 @@
+[
+  {
+    "runId": "000000000000000000000000000000c3",
+    "workflow": "inert-approval",
+    "version": 1,
+    "title": "Inert gamma",
+    "status": "waiting",
+    "detail": "approve",
+    "result": null,
+    "pauses": 0,
+    "retired": false,
+    "resumesAt": null,
+    "parentRunId": null,
+    "parentStep": null,
+    "startedAt": "2026-01-01T00:00:07.000Z",
+    "updatedAt": "2026-01-01T00:00:11.000Z",
+    "endedAt": null
+  },
+  {
+    "runId": "000000000000000000000000000000b2",
+    "workflow": "inert-approval",
+    "version": 1,
+    "title": "Inert beta",
+    "status": "waiting",
+    "detail": "approve",
+    "result": null,
+    "pauses": 0,
+    "retired": false,
+    "resumesAt": null,
+    "parentRunId": null,
+    "parentStep": null,
+    "startedAt": "2026-01-01T00:00:03.000Z",
+    "updatedAt": "2026-01-01T00:00:06.000Z",
+    "endedAt": null
+  },
+  {
+    "runId": "000000000000000000000000000000a1",
+    "workflow": "inert-approval",
+    "version": 1,
+    "title": "Inert alpha",
+    "status": "waiting",
+    "detail": "approve",
+    "result": null,
+    "pauses": 0,
+    "retired": false,
+    "resumesAt": null,
+    "parentRunId": null,
+    "parentStep": null,
+    "startedAt": "2026-01-01T00:00:00.000Z",
+    "updatedAt": "2026-01-01T00:00:02.000Z",
+    "endedAt": null
+  }
+]

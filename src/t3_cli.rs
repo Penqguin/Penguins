@@ -198,7 +198,7 @@ fn invalid_forward_guard_error() -> String {
     format!("Refusing to recursively invoke `t3` through `penguins` (invalid {FORWARD_GUARD_ENV}).")
 }
 
-fn format_forward_guard(current_pid: u32, is_wrapper: bool) -> String {
+pub(crate) fn format_forward_guard(current_pid: u32, is_wrapper: bool) -> String {
     if is_wrapper {
         format!("{FORWARD_GUARD_PREFIX}:{current_pid}:{FORWARD_GUARD_WRAPPER_MARKER}")
     } else {
@@ -241,7 +241,7 @@ fn parse_forward_guard(raw: Option<&OsStr>) -> Result<Option<ParsedForwardGuard>
     }))
 }
 
-fn check_forward_guard(
+pub(crate) fn check_forward_guard(
     raw: Option<&OsStr>,
     current_pid: u32,
     parent_pid: Option<u32>,
@@ -279,7 +279,7 @@ pub fn next_forward_guard(raw: Option<&OsStr>, current_pid: u32) -> Result<Strin
     Ok(format_forward_guard(current_pid, false))
 }
 
-fn current_parent_pid() -> Option<u32> {
+pub(crate) fn current_parent_pid() -> Option<u32> {
     #[cfg(unix)]
     {
         Some(std::os::unix::process::parent_id())
@@ -321,7 +321,7 @@ fn is_shell_interpreter_name(raw_name: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn is_process_shell_interpreter(pid: u32) -> Result<bool, String> {
+pub(crate) fn is_process_shell_interpreter(pid: u32) -> Result<bool, String> {
     let comm_path = format!("/proc/{pid}/comm");
     let exe_path = format!("/proc/{pid}/exe");
 
@@ -353,7 +353,7 @@ fn is_process_shell_interpreter(pid: u32) -> Result<bool, String> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn is_process_shell_interpreter(pid: u32) -> Result<bool, String> {
+pub(crate) fn is_process_shell_interpreter(pid: u32) -> Result<bool, String> {
     let pid_arg = pid.to_string();
     let mut last_err = String::new();
     for ps_bin in ["/bin/ps", "/usr/bin/ps"] {
@@ -395,7 +395,7 @@ fn is_process_shell_interpreter(_pid: u32) -> Result<bool, String> {
     Err("parent process inspection is unsupported on this platform".to_owned())
 }
 
-fn is_wrapper_script(path: &Path) -> bool {
+pub(crate) fn is_wrapper_script(path: &Path) -> bool {
     #[cfg(not(unix))]
     if path
         .extension()

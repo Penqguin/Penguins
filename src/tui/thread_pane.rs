@@ -34,7 +34,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod actions;
+pub(in crate::tui) mod actions;
 mod create_delivery;
 mod delivery;
 mod event_loop;
@@ -165,6 +165,12 @@ pub struct ThreadPane {
     viewport_height: usize,
     show_startup_art: bool,
     thread_picker_numbers: Vec<ThreadPickerIdentity>,
+    pub(in crate::tui::thread_pane) local_cli_jobs: actions::local_cli_jobs::LocalCliJobTracker,
+    pub(in crate::tui::thread_pane) pending_signal_lookup:
+        Option<actions::parity::PendingSignalLookup>,
+    pub(in crate::tui::thread_pane) last_workflow_list_query:
+        Option<crate::env::local_cli::workflows::WorkflowListQuery>,
+    pub(in crate::tui::thread_pane) last_git_diff: actions::parity_desktop::GitDiffOptions,
 }
 
 impl ThreadPane {
@@ -294,6 +300,10 @@ impl ThreadPane {
             viewport_height: 1,
             show_startup_art,
             thread_picker_numbers: Vec::new(),
+            local_cli_jobs: actions::local_cli_jobs::LocalCliJobTracker::default(),
+            pending_signal_lookup: None,
+            last_workflow_list_query: None,
+            last_git_diff: actions::parity_desktop::GitDiffOptions::default(),
         }
     }
 
@@ -828,6 +838,9 @@ impl ThreadPane {
             }
             HubEvent::Notice(msg) | HubEvent::Error(msg) => {
                 self.set_toast(msg);
+            }
+            HubEvent::LocalCliJobUpdated(update) => {
+                self.apply_local_cli_job_update(update, client);
             }
             HubEvent::Shutdown => {
                 self.should_quit = true;

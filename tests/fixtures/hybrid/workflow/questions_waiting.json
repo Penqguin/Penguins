@@ -1,0 +1,47 @@
+[
+  {
+    "runId": "000000000000000000000000000000a1",
+    "name": "approve",
+    "request": {
+      "title": "Approve alpha? (ready)",
+      "choices": [
+        "Approve",
+        "Reject"
+      ],
+      "kind": "approval"
+    },
+    "kind": "approval",
+    "askedAt": "2026-01-01T00:00:02.000Z",
+    "thread": null
+  },
+  {
+    "runId": "000000000000000000000000000000b2",
+    "name": "approve",
+    "request": {
+      "title": "Approve beta? (ready)",
+      "choices": [
+        "Approve",
+        "Reject"
+      ],
+      "kind": "approval"
+    },
+    "kind": "approval",
+    "askedAt": "2026-01-01T00:00:05.000Z",
+    "thread": null
+  },
+  {
+    "runId": "000000000000000000000000000000c3",
+    "name": "approve",
+    "request": {
+      "title": "Approve gamma? (ready)",
+      "choices": [
+        "Approve",
+        "Reject"
+      ],
+      "kind": "approval"
+    },
+    "kind": "approval",
+    "askedAt": "2026-01-01T00:00:10.000Z",
+    "thread": null
+  }
+]

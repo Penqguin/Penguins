@@ -15,6 +15,13 @@ pub enum Command {
     New,
     Project,
     AddProject,
+    Projects,
+    Workflows,
+    Git,
+    Browser,
+    Settings,
+    Theme,
+    Usage,
     Status,
     Skills,
     Model,
@@ -97,6 +104,57 @@ const DEFINITIONS: &[Definition] = &[
         aliases: &[],
         argument: ArgSpec::None,
         help: "Register and open the current directory",
+    },
+    Definition {
+        command: Command::Projects,
+        name: "/projects",
+        aliases: &[],
+        argument: ArgSpec::Optional("[list|rename|remove]"),
+        help: "List, rename, or remove local projects",
+    },
+    Definition {
+        command: Command::Workflows,
+        name: "/workflows",
+        aliases: &[],
+        argument: ArgSpec::Optional("[list|show|questions|start|resume|cancel|signal|withdraw]"),
+        help: "Inspect and control local workflows",
+    },
+    Definition {
+        command: Command::Git,
+        name: "/git",
+        aliases: &[],
+        argument: ArgSpec::Optional("[branches|status|diff]"),
+        help: "Inspect project git branches, status, and diff (read-only)",
+    },
+    Definition {
+        command: Command::Browser,
+        name: "/browser",
+        aliases: &[],
+        argument: ArgSpec::Required("open <url>"),
+        help: "Open an http(s) URL in the local browser",
+    },
+    Definition {
+        command: Command::Settings,
+        name: "/settings",
+        aliases: &[],
+        argument: ArgSpec::None,
+        help: "Show local T3 service and access status (read-only)",
+    },
+    Definition {
+        command: Command::Theme,
+        name: "/theme",
+        aliases: &[],
+        argument: ArgSpec::Optional("[show|set <id|file>|clear]"),
+        help: "Show, set, or clear the local environment theme",
+    },
+    Definition {
+        command: Command::Usage,
+        name: "/usage",
+        aliases: &[],
+        argument: ArgSpec::Optional(
+            "[limits|tokens|cost] [--since YYYY-MM-DD] [--until YYYY-MM-DD]",
+        ),
+        help: "Show local subscription limits, token totals, and estimated cost",
     },
     Definition {
         command: Command::Status,
@@ -183,6 +241,12 @@ impl Command {
                 self,
                 Self::Project
                     | Self::AddProject
+                    | Self::Projects
+                    | Self::Workflows
+                    | Self::Browser
+                    | Self::Settings
+                    | Self::Theme
+                    | Self::Usage
                     | Self::Sidebar
                     | Self::Side
                     | Self::Tree

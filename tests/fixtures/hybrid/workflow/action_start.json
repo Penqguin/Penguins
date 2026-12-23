@@ -1,0 +1,20 @@
+{
+  "run": {
+    "runId": "000000000000000000000000000000a1",
+    "workflow": "inert-approval",
+    "version": 1,
+    "title": "inert-approval fixture-run-a",
+    "status": "running",
+    "detail": null,
+    "result": null,
+    "pauses": 0,
+    "retired": false,
+    "resumesAt": null,
+    "parentRunId": null,
+    "parentStep": null,
+    "startedAt": "2026-01-01T00:00:00.000Z",
+    "updatedAt": "2026-01-01T00:00:00.000Z",
+    "endedAt": null
+  },
+  "steps": []
+}
