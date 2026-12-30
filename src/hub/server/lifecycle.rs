@@ -152,8 +152,9 @@ fn serve(server: &HubServer, listener: &UnixListener) -> Result<(), String> {
                     };
                     let client_id = server.next_client_id.fetch_add(1, Ordering::Relaxed);
                     let core = server.core.clone();
+                    let limits = server.transport_limits;
                     let handle = thread::spawn(move || {
-                        let _ = client_loop(client_id, core, stream);
+                        let _ = client_loop(client_id, core, stream, limits);
                     });
                     workers.push((conn, handle));
                 }

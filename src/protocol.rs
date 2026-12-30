@@ -770,6 +770,18 @@ pub enum HubRequest {
         #[serde(default)]
         refresh: bool,
     },
+    /// Resolves a local Thread's authoritative checkout path and shared-worktree status.
+    ResolveThreadCheckout {
+        env_id: String,
+        thread_id: String,
+    },
+    /// Captures a frozen read-only local review snapshot for the originating Thread (ADR-0017).
+    CaptureReviewSnapshot {
+        env_id: String,
+        thread_id: String,
+        #[serde(default)]
+        request: crate::review::ReviewSnapshotRequest,
+    },
     Shutdown,
 }
 
@@ -824,6 +836,8 @@ pub enum HubResponse {
     },
     LocalCliJob(LocalCliJobStatus),
     Capabilities(EnvironmentCapabilities),
+    ThreadCheckout(crate::review::ResolvedThreadCheckout),
+    ReviewSnapshot(Box<crate::review::ReviewSnapshot>),
     Error(String),
 }
 
@@ -854,6 +868,27 @@ pub enum HubEvent {
     Shutdown,
 }
 
+/// Discriminates the logical Hub payload carried inside a bounded [`TransportChunk`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportChunkKind {
+    Request,
+    Response,
+    Event,
+}
+
+/// Bounded chunk frame used to transfer large Hub payloads without raising single-frame IPC limits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportChunk {
+    pub id: u64,
+    pub chunk_kind: TransportChunkKind,
+    pub chunk_index: usize,
+    pub total_chunks: usize,
+    pub total_bytes: usize,
+    pub payload_sha256: String,
+    pub data_b64: String,
+}
+
 /// Wire envelope sent over the Hub Unix socket (newline-delimited JSON).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -861,6 +896,7 @@ pub enum HubWireMessage {
     Request { id: u64, request: HubRequest },
     Response { id: u64, response: HubResponse },
     Event { event: HubEvent },
+    Chunk(TransportChunk),
 }
 
 /// Synchronous client seam used by Sidebar and ThreadPane views.

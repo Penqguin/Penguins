@@ -1,7 +1,7 @@
 use super::dispatch::handle_request;
 use super::{Core, OutboundTarget, Subscriber, SubscriberRole};
-use crate::hub::MAX_RESPONSE_FRAME_BYTES;
-use crate::protocol::{HubEvent, HubResponse, HubWireMessage, ThreadSnapshotData};
+use crate::hub::transport::{ChunkAssembler, ChunkStep, TransportLimits, encode_outbound_frames};
+use crate::protocol::{HubEvent, HubRequest, HubResponse, HubWireMessage, ThreadSnapshotData};
 use crate::triage::TriageEngine;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -15,27 +15,40 @@ use std::thread;
 use std::time::Duration;
 
 const OUTBOUND_QUEUE_CAP: usize = 64;
-const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn client_loop(
     client_id: u64,
     core: Arc<Mutex<Core>>,
     stream: UnixStream,
+    limits: TransportLimits,
 ) -> Result<(), String> {
     let mut writer_stream = stream.try_clone().map_err(|e| e.to_string())?;
     let _ = writer_stream.set_write_timeout(Some(Duration::from_millis(250)));
     let (tx, rx) = mpsc::sync_channel::<HubWireMessage>(OUTBOUND_QUEUE_CAP);
     let writer_handle = thread::spawn(move || {
+        let mut next_event_transfer_id = 1u64;
         while let Ok(message) = rx.recv() {
-            let Ok(mut buf) = encode_message(&message, MAX_RESPONSE_FRAME_BYTES) else {
-                continue;
-            };
-            buf.push(b'\n');
-            if writer_stream
-                .write_all(&buf)
-                .and_then(|_| writer_stream.flush())
-                .is_err()
-            {
+            let frames = encode_outbound_frames(&message, &limits, &mut next_event_transfer_id);
+            let is_chunked = frames.len() > 1;
+            if is_chunked {
+                let _ = writer_stream.set_write_timeout(Some(Duration::from_secs(2)));
+            }
+            let mut failed = false;
+            for mut buf in frames {
+                buf.push(b'\n');
+                if writer_stream
+                    .write_all(&buf)
+                    .and_then(|_| writer_stream.flush())
+                    .is_err()
+                {
+                    failed = true;
+                    break;
+                }
+            }
+            if is_chunked {
+                let _ = writer_stream.set_write_timeout(Some(Duration::from_millis(250)));
+            }
+            if failed {
                 // Unblock the reader thread immediately if the outbound half fails.
                 let _ = writer_stream.shutdown(Shutdown::Read);
                 break;
@@ -43,10 +56,11 @@ pub(super) fn client_loop(
         }
     });
 
+    let mut request_assembler = ChunkAssembler::new_request(&limits);
     let mut reader = BufReader::new(stream);
     let mut result = Ok(());
     loop {
-        match read_bounded_line(&mut reader, MAX_REQUEST_FRAME_BYTES) {
+        match read_bounded_line(&mut reader, limits.request_frame_limit) {
             Ok(None) => break,
             Ok(Some(line)) => {
                 let wire: HubWireMessage = match serde_json::from_str(&line) {
@@ -56,14 +70,48 @@ pub(super) fn client_loop(
                         break;
                     }
                 };
-                if let HubWireMessage::Request { id, request } = wire {
-                    let response = handle_request(client_id, &core, request, &tx);
-                    if tx.send(HubWireMessage::Response { id, response }).is_err() {
+                match wire {
+                    HubWireMessage::Request { id, request } => {
+                        let response = handle_request(client_id, &core, request, &tx);
+                        if tx.send(HubWireMessage::Response { id, response }).is_err() {
+                            break;
+                        }
+                    }
+                    HubWireMessage::Chunk(chunk) => match request_assembler.push(chunk) {
+                        Ok(ChunkStep::Pending | ChunkStep::IgnoredAborted) => {}
+                        Ok(ChunkStep::Complete { id, payload }) => {
+                            let response = match serde_json::from_slice::<HubRequest>(&payload) {
+                                Ok(request) => handle_request(client_id, &core, request, &tx),
+                                Err(err) => HubResponse::Error(format!(
+                                    "invalid chunked Hub request: {err}"
+                                )),
+                            };
+                            if tx.send(HubWireMessage::Response { id, response }).is_err() {
+                                break;
+                            }
+                        }
+                        Err((id, err)) => {
+                            if tx
+                                .send(HubWireMessage::Response {
+                                    id,
+                                    response: HubResponse::Error(err),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    },
+                    HubWireMessage::Response { .. } | HubWireMessage::Event { .. } => {
+                        result = Err("unexpected non-request Hub wire message".into());
                         break;
                     }
                 }
             }
             Err(e) => {
+                let _ = tx.try_send(HubWireMessage::Event {
+                    event: HubEvent::Error(e.clone()),
+                });
                 result = Err(e);
                 break;
             }
@@ -76,22 +124,9 @@ pub(super) fn client_loop(
     result
 }
 
+#[cfg(test)]
 fn encode_message(message: &HubWireMessage, limit: usize) -> serde_json::Result<Vec<u8>> {
-    let encoded = serde_json::to_vec(message)?;
-    if encoded.len() <= limit {
-        return Ok(encoded);
-    }
-    let detail = format!("Hub update exceeded the {limit}-byte response limit.");
-    let fallback = match message {
-        HubWireMessage::Response { id, .. } => HubWireMessage::Response {
-            id: *id,
-            response: HubResponse::Error(detail),
-        },
-        _ => HubWireMessage::Event {
-            event: HubEvent::Error(detail),
-        },
-    };
-    serde_json::to_vec(&fallback)
+    crate::hub::transport::encode_single_frame_with_fallback(message, limit)
 }
 
 fn read_bounded_line(

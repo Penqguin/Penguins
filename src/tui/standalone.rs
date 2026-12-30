@@ -81,6 +81,35 @@ impl StandaloneHubClient {
         .map_err(|e| e.to_string())
     }
 
+    fn fetch_local_review_inputs(
+        &mut self,
+        env_id: &str,
+        thread_id: &str,
+    ) -> Result<
+        (
+            EnvironmentKind,
+            ThreadSnapshotData,
+            crate::env::ShellSnapshot,
+        ),
+        String,
+    > {
+        let kind = self.env.summary().kind;
+        if env_id != self.env.id() {
+            return Err(format!("Unknown environment `{env_id}`."));
+        }
+        if kind != EnvironmentKind::Local || env_id != "local" {
+            return Err(format!(
+                "Local review is unavailable for Environment `{env_id}` (remote review is deferred; zero local fallback)."
+            ));
+        }
+        let thread = self
+            .env
+            .fetch_thread(thread_id)
+            .map_err(|e| e.to_string())?;
+        let shell = self.env.fetch_shell().map_err(|e| e.to_string())?;
+        Ok((kind, thread, shell))
+    }
+
     fn reconcile_standalone_project_job(
         &mut self,
         pending: crate::env::local_cli::PendingProjectReconcile,
@@ -852,6 +881,38 @@ impl HubClient for StandaloneHubClient {
                     self.local_cli.cached_capabilities(&env_id, kind),
                 ))
             }
+            HubRequest::ResolveThreadCheckout { env_id, thread_id } => {
+                match self.fetch_local_review_inputs(&env_id, &thread_id) {
+                    Ok((kind, thread, shell)) => {
+                        match crate::review::resolve_thread_checkout(
+                            &env_id,
+                            kind,
+                            &thread,
+                            &shell,
+                            &crate::review::SnapshotLimits::default(),
+                        ) {
+                            Ok((resolved, _)) => Ok(HubResponse::ThreadCheckout(resolved)),
+                            Err(err) => Ok(HubResponse::Error(err.to_string())),
+                        }
+                    }
+                    Err(err) => Ok(HubResponse::Error(err)),
+                }
+            }
+            HubRequest::CaptureReviewSnapshot {
+                env_id,
+                thread_id,
+                request,
+            } => match self.fetch_local_review_inputs(&env_id, &thread_id) {
+                Ok((kind, thread, shell)) => {
+                    match crate::review::capture_review_snapshot(
+                        &env_id, kind, &thread, &shell, &request,
+                    ) {
+                        Ok(snapshot) => Ok(HubResponse::ReviewSnapshot(Box::new(snapshot))),
+                        Err(err) => Ok(HubResponse::Error(err.to_string())),
+                    }
+                }
+                Err(err) => Ok(HubResponse::Error(err)),
+            },
             HubRequest::Shutdown => {
                 self.pending_events.push_back(HubEvent::Shutdown);
                 Ok(HubResponse::Ok)

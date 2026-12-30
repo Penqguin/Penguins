@@ -15,14 +15,21 @@ const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_GITDIR_FILE_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Default)]
-pub(super) struct GitSuppressionOverrides {
+pub(crate) struct GitSuppressionOverrides {
     pub(super) filters: BTreeSet<String>,
     pub(super) diff_drivers: BTreeSet<String>,
     pub(super) protocols: BTreeSet<String>,
 }
 
+#[derive(Debug)]
+pub(crate) struct InspectedGitRepo {
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+    pub overrides: GitSuppressionOverrides,
+}
+
 impl GitSuppressionOverrides {
-    pub(super) fn push_args(&self, args: &mut Vec<String>) {
+    pub(crate) fn push_args(&self, args: &mut Vec<String>) {
         for name in &self.filters {
             for entry in [
                 format!("filter.{name}.clean="),
@@ -55,7 +62,13 @@ impl GitSuppressionOverrides {
 pub(super) fn inspect_repo(
     root: &TrustedProjectRoot,
 ) -> Result<GitSuppressionOverrides, LocalCliError> {
-    let (gitdir, commondir) = resolve_git_dirs(root.path())?;
+    inspect_repo_path(root.path()).map(|inspected| inspected.overrides)
+}
+
+/// Validates that `root_path` is directly a git working tree (never via ancestor discovery)
+/// and returns canonical `git_dir`, `common_dir`, and safe suppression overrides.
+pub(crate) fn inspect_repo_path(root_path: &Path) -> Result<InspectedGitRepo, LocalCliError> {
+    let (gitdir, commondir) = resolve_git_dirs(root_path)?;
     check_unsafe_objects(&gitdir)?;
     if commondir != gitdir {
         check_unsafe_objects(&commondir)?;
@@ -73,9 +86,7 @@ pub(super) fn inspect_repo(
             continue;
         }
         match read_bounded_text(&cfg_path, MAX_GIT_CONFIG_BYTES) {
-            Ok(content) => {
-                parse_and_validate_config(&content, root.path(), &gitdir, &mut overrides)?
-            }
+            Ok(content) => parse_and_validate_config(&content, root_path, &gitdir, &mut overrides)?,
             Err(e) if optional && e.kind() == io::ErrorKind::NotFound => {}
             Err(e) if !optional && e.kind() == io::ErrorKind::NotFound => {
                 return Err(err_rej("Git config file missing; failing closed."));
@@ -83,7 +94,11 @@ pub(super) fn inspect_repo(
             Err(_) => return Err(err_rej("Failed reading git config; failing closed.")),
         }
     }
-    Ok(overrides)
+    Ok(InspectedGitRepo {
+        git_dir: gitdir,
+        common_dir: commondir,
+        overrides,
+    })
 }
 
 fn resolve_git_dirs(root: &Path) -> Result<(PathBuf, PathBuf), LocalCliError> {

@@ -202,6 +202,73 @@ pub enum DesktopGitReport {
     Branches(DesktopGitBranchesReport),
 }
 
+pub(crate) struct SafeGitOutput {
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+}
+
+pub(crate) fn push_safe_git_base_args(
+    args: &mut Vec<String>,
+    suppressions: &git_config::GitSuppressionOverrides,
+    dir: &str,
+) {
+    let hooks = format!("core.hooksPath={NULL_DEV}");
+    let attrs = format!("core.attributesFile={NULL_DEV}");
+    args.extend(
+        [
+            "--no-pager",
+            "--no-optional-locks",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "pager.status=false",
+            "-c",
+            "pager.diff=false",
+            "-c",
+            "pager.for-each-ref=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &hooks,
+            "-c",
+            "core.sshCommand=false",
+            "-c",
+            "core.askPass=false",
+            "-c",
+            "core.editor=false",
+            "-c",
+            "core.gitProxy=",
+            "-c",
+            &attrs,
+            "-c",
+            "credential.helper=",
+            "-c",
+            "gpg.program=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "color.ui=never",
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "gc.auto=0",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    suppressions.push_args(args);
+    args.extend(["-C".to_owned(), dir.to_owned()]);
+}
+
 pub fn build_safe_git_args(
     root: &TrustedProjectRoot,
     q: &DesktopGitQuery,
@@ -215,56 +282,8 @@ pub fn build_safe_git_args(
         .to_str()
         .ok_or_else(|| err_in("Project path not UTF-8."))?;
     let suppressions = git_config::inspect_repo(root)?;
-    let hooks = format!("core.hooksPath={NULL_DEV}");
-    let attrs = format!("core.attributesFile={NULL_DEV}");
-    let mut a: Vec<String> = [
-        "--no-pager",
-        "-c",
-        "core.pager=cat",
-        "-c",
-        "pager.status=false",
-        "-c",
-        "pager.diff=false",
-        "-c",
-        "pager.for-each-ref=false",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        &hooks,
-        "-c",
-        "core.sshCommand=false",
-        "-c",
-        "core.askPass=false",
-        "-c",
-        "core.editor=false",
-        "-c",
-        "core.gitProxy=",
-        "-c",
-        &attrs,
-        "-c",
-        "credential.helper=",
-        "-c",
-        "gpg.program=false",
-        "-c",
-        "diff.external=",
-        "-c",
-        "diff.noprefix=false",
-        "-c",
-        "diff.mnemonicPrefix=false",
-        "-c",
-        "color.ui=never",
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "submodule.recurse=false",
-        "-c",
-        "gc.auto=0",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    suppressions.push_args(&mut a);
-    a.extend(["-C".to_owned(), dir.to_owned()]);
+    let mut a = Vec::new();
+    push_safe_git_base_args(&mut a, &suppressions, dir);
     match q {
         DesktopGitQuery::Status { .. } => a.extend(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"].map(str::to_owned)),
         DesktopGitQuery::Diff { scope, path, stat_only, .. } => {
@@ -395,31 +414,87 @@ pub fn parse_git_branches_output(
     r
 }
 
-pub fn run_local_git_query(
-    root: &TrustedProjectRoot,
-    q: &DesktopGitQuery,
-    cfg: &DesktopGitConfig,
-) -> Result<DesktopGitReport, LocalCliError> {
-    let (args, trunc_out, limit, to) = (
-        build_safe_git_args(root, q)?,
-        matches!(q, DesktopGitQuery::Diff { .. }),
-        cfg.max_output_bytes.max(128),
-        cfg.timeout.max(Duration::from_millis(50)),
-    );
-    let mut cmd = Command::new(
-        cfg.git_binary
-            .as_deref()
-            .unwrap_or_else(|| Path::new("git")),
-    );
-    cmd.args(&args)
+#[cfg(unix)]
+unsafe extern "C" {
+    fn fchdir(fd: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+pub(crate) fn run_safe_git_raw(
+    root_path: &Path,
+    git_binary: Option<&Path>,
+    args: &[String],
+    timeout: Duration,
+    max_output_bytes: usize,
+    truncate_on_cap: bool,
+) -> Result<SafeGitOutput, LocalCliError> {
+    run_safe_git_raw_impl(
+        root_path,
+        #[cfg(unix)]
+        None,
+        git_binary,
+        args,
+        timeout,
+        max_output_bytes,
+        truncate_on_cap,
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn run_safe_git_raw_at(
+    root_path: &Path,
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    git_binary: Option<&Path>,
+    args: &[String],
+    timeout: Duration,
+    max_output_bytes: usize,
+    truncate_on_cap: bool,
+) -> Result<SafeGitOutput, LocalCliError> {
+    run_safe_git_raw_impl(
+        root_path,
+        Some(dir_fd),
+        git_binary,
+        args,
+        timeout,
+        max_output_bytes,
+        truncate_on_cap,
+    )
+}
+
+fn run_safe_git_raw_impl(
+    root_path: &Path,
+    #[cfg(unix)] dir_fd: Option<std::os::fd::BorrowedFd<'_>>,
+    git_binary: Option<&Path>,
+    args: &[String],
+    timeout: Duration,
+    max_output_bytes: usize,
+    truncate_on_cap: bool,
+) -> Result<SafeGitOutput, LocalCliError> {
+    let limit = max_output_bytes.max(128);
+    let to = timeout.max(Duration::from_millis(50));
+    let mut cmd = Command::new(git_binary.unwrap_or_else(|| Path::new("git")));
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    isolate_git_env(&mut cmd, root.path());
+    isolate_git_env(&mut cmd, root_path);
     #[cfg(unix)]
     {
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        if let Some(fd) = dir_fd {
+            let raw_fd = fd.as_raw_fd();
+            // SAFETY: `fchdir` is async-signal-safe and `fd` remains open in the parent
+            // across `spawn()`; `O_CLOEXEC` closes it on `exec`.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if fchdir(raw_fd) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
     }
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -484,7 +559,7 @@ pub fn run_local_git_query(
         if stdout_exceeded.load(Ordering::Acquire) {
             kill_process_tree(&mut child);
             let _ = stderr_rx.recv_timeout(PIPE_KILL_GRACE);
-            if !trunc_out {
+            if !truncate_on_cap {
                 let _ = stdout_rx.recv_timeout(PIPE_KILL_GRACE);
                 return Err(LocalCliError::OutputTooLarge { limit_bytes: limit });
             }
@@ -496,7 +571,13 @@ pub fn run_local_git_query(
                 .map_err(|e| LocalCliError::Io {
                     reason: e.to_string(),
                 })?;
-            return Ok(build_diff_report(root.project_id(), q, cfg, &stdout, true));
+            return Ok(SafeGitOutput {
+                exit_code: None,
+                success: false,
+                stdout,
+                stderr: Vec::new(),
+                truncated: true,
+            });
         }
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -524,19 +605,51 @@ pub fn run_local_git_query(
     };
     let (stdout, hit) = collect_pipe(child_pid, &stdout_rx, dl, to, "stdout")?;
     let (stderr, _) = collect_pipe(child_pid, &stderr_rx, dl, to, "stderr")?;
-    if hit && !trunc_out {
+    if hit && !truncate_on_cap {
         return Err(LocalCliError::OutputTooLarge { limit_bytes: limit });
     }
-    if !(status.success() || (trunc_out && hit)) {
+    Ok(SafeGitOutput {
+        exit_code: status.code(),
+        success: status.success(),
+        stdout,
+        stderr,
+        truncated: hit,
+    })
+}
+
+pub fn run_local_git_query(
+    root: &TrustedProjectRoot,
+    q: &DesktopGitQuery,
+    cfg: &DesktopGitConfig,
+) -> Result<DesktopGitReport, LocalCliError> {
+    let args = build_safe_git_args(root, q)?;
+    let trunc_out = matches!(q, DesktopGitQuery::Diff { .. });
+    let out = run_safe_git_raw(
+        root.path(),
+        cfg.git_binary.as_deref(),
+        &args,
+        cfg.timeout,
+        cfg.max_output_bytes,
+        trunc_out,
+    )?;
+    if !(out.success || (trunc_out && out.truncated)) {
         let msg = sanitize_bounded_line(
-            &String::from_utf8_lossy(if stderr.is_empty() { &stdout } else { &stderr }),
+            &String::from_utf8_lossy(if out.stderr.is_empty() {
+                &out.stdout
+            } else {
+                &out.stderr
+            }),
             DEFAULT_MAX_DIAGNOSTIC_BYTES,
             None,
         );
         return Err(LocalCliError::Rejected {
-            exit_code: status.code(),
+            exit_code: out.exit_code,
             reason: if msg.is_empty() {
-                format!("git exited {status}.")
+                format!(
+                    "git exited {}.",
+                    out.exit_code
+                        .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+                )
             } else {
                 msg
             },
@@ -545,12 +658,14 @@ pub fn run_local_git_query(
     let pid = root.project_id().to_owned();
     Ok(match q {
         DesktopGitQuery::Status { .. } => DesktopGitReport::Status(
-            parse_git_status_porcelain_v2_z(&pid, &stdout, cfg.max_entries),
+            parse_git_status_porcelain_v2_z(&pid, &out.stdout, cfg.max_entries),
         ),
-        DesktopGitQuery::Diff { .. } => build_diff_report(&pid, q, cfg, &stdout, hit),
-        DesktopGitQuery::Branches { .. } => {
-            DesktopGitReport::Branches(parse_git_branches_output(&pid, &stdout, cfg.max_entries))
-        }
+        DesktopGitQuery::Diff { .. } => build_diff_report(&pid, q, cfg, &out.stdout, out.truncated),
+        DesktopGitQuery::Branches { .. } => DesktopGitReport::Branches(parse_git_branches_output(
+            &pid,
+            &out.stdout,
+            cfg.max_entries,
+        )),
     })
 }
 

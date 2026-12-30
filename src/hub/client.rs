@@ -10,8 +10,12 @@
 //! - While awaiting a matching `Response { id }`, interleaved asynchronous `Event` frames are
 //!   queued in FIFO order for subsequent [`HubClient::poll_event`] calls.
 
-use super::{MAX_RESPONSE_FRAME_BYTES, is_browse_pane};
-use crate::protocol::{HubClient, HubEvent, HubRequest, HubResponse, HubWireMessage};
+use super::is_browse_pane;
+use super::transport::{ChunkAssembler, ChunkStep, TransportLimits, encode_request_frames};
+use crate::protocol::{
+    HubClient, HubEvent, HubRequest, HubResponse, HubWireMessage, TransportChunk,
+    TransportChunkKind,
+};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::Shutdown;
@@ -32,6 +36,9 @@ pub struct UnixSocketHubClient {
     last_subscription: Option<HubRequest>,
     last_side_subscription: Option<HubRequest>,
     last_window_binding: Option<HubRequest>,
+    transport_limits: TransportLimits,
+    response_assembler: ChunkAssembler,
+    event_assembler: ChunkAssembler,
 }
 
 impl UnixSocketHubClient {
@@ -40,6 +47,7 @@ impl UnixSocketHubClient {
         let writer =
             UnixStream::connect(path).map_err(|e| format!("connect to Penguins Hub: {e}"))?;
         let reader = writer.try_clone().map_err(|e| e.to_string())?;
+        let transport_limits = TransportLimits::default();
         Ok(Self {
             socket_path: path.to_path_buf(),
             writer,
@@ -52,13 +60,26 @@ impl UnixSocketHubClient {
             last_subscription: None,
             last_side_subscription: None,
             last_window_binding: None,
+            response_assembler: ChunkAssembler::new_response(&transport_limits),
+            event_assembler: ChunkAssembler::new_event(&transport_limits),
+            transport_limits,
         })
+    }
+
+    /// Overrides the bounded chunked wire transport limits enforced by this client.
+    pub fn with_transport_limits(mut self, limits: TransportLimits) -> Self {
+        self.transport_limits = limits;
+        self.response_assembler = ChunkAssembler::new_response(&limits);
+        self.event_assembler = ChunkAssembler::new_event(&limits);
+        self
     }
 
     fn reset_broken_stream(&mut self) {
         let _ = self.writer.shutdown(Shutdown::Both);
         self.partial_line = Vec::new();
         self.ready_lines.clear();
+        self.response_assembler.clear();
+        self.event_assembler.clear();
         self.disconnected = true;
     }
 
@@ -70,6 +91,8 @@ impl UnixSocketHubClient {
         self.reader = reader;
         self.partial_line = Vec::new();
         self.ready_lines.clear();
+        self.response_assembler.clear();
+        self.event_assembler.clear();
         self.disconnected = false;
         if let Some(binding) = self.last_window_binding.clone() {
             match self.send_and_await(binding) {
@@ -143,11 +166,10 @@ impl UnixSocketHubClient {
                 };
                 self.ready_lines.push_back(line);
             } else {
-                if self.partial_line.len() >= MAX_RESPONSE_FRAME_BYTES {
+                if self.partial_line.len() >= self.transport_limits.response_frame_limit {
+                    let limit = self.transport_limits.response_frame_limit;
                     self.reset_broken_stream();
-                    return Err(format!(
-                        "Hub frame exceeds maximum size ({MAX_RESPONSE_FRAME_BYTES} bytes)."
-                    ));
+                    return Err(format!("Hub frame exceeds maximum size ({limit} bytes)."));
                 }
                 self.partial_line.push(byte);
             }
@@ -244,19 +266,74 @@ impl UnixSocketHubClient {
         }
     }
 
+    fn handle_chunk_during_await(
+        &mut self,
+        expected_id: u64,
+        chunk: TransportChunk,
+    ) -> Result<Option<HubResponse>, String> {
+        match chunk.chunk_kind {
+            TransportChunkKind::Response => {
+                if chunk.id != expected_id {
+                    return Ok(None);
+                }
+                match self.response_assembler.push(chunk) {
+                    Ok(ChunkStep::Pending | ChunkStep::IgnoredAborted) => Ok(None),
+                    Ok(ChunkStep::Complete { payload, .. }) => {
+                        serde_json::from_slice(&payload).map(Some).map_err(|e| {
+                            self.reset_broken_stream();
+                            format!("invalid chunked Hub response: {e}")
+                        })
+                    }
+                    Err((_, err)) => {
+                        self.reset_broken_stream();
+                        Err(err)
+                    }
+                }
+            }
+            TransportChunkKind::Event => match self.event_assembler.push(chunk) {
+                Ok(ChunkStep::Pending | ChunkStep::IgnoredAborted) => Ok(None),
+                Ok(ChunkStep::Complete { payload, .. }) => {
+                    let event = serde_json::from_slice::<HubEvent>(&payload).map_err(|e| {
+                        self.reset_broken_stream();
+                        format!("invalid chunked Hub event: {e}")
+                    })?;
+                    self.queued_events.push_back(event);
+                    Ok(None)
+                }
+                Err((_, err)) => {
+                    self.reset_broken_stream();
+                    Err(err)
+                }
+            },
+            TransportChunkKind::Request => {
+                self.reset_broken_stream();
+                Err("Unexpected Request chunk from Penguins Hub.".into())
+            }
+        }
+    }
+
     fn send_and_await(&mut self, req: HubRequest) -> Result<HubResponse, String> {
         self.next_id += 1;
         let id = self.next_id;
-        let wire = HubWireMessage::Request { id, request: req };
-        let mut encoded = serde_json::to_vec(&wire).map_err(|e| e.to_string())?;
-        encoded.push(b'\n');
-        if let Err(err) = self
-            .writer
-            .write_all(&encoded)
-            .and_then(|_| self.writer.flush())
-        {
+        let frames = encode_request_frames(id, &req, &self.transport_limits)?;
+        self.response_assembler.clear();
+        let is_chunked = frames.len() > 1;
+        if is_chunked {
+            let _ = self.writer.set_write_timeout(Some(Duration::from_secs(5)));
+        }
+        for mut encoded in frames {
+            encoded.push(b'\n');
+            if let Err(err) = self.writer.write_all(&encoded) {
+                self.reset_broken_stream();
+                return Err(err.to_string());
+            }
+        }
+        if let Err(err) = self.writer.flush() {
             self.reset_broken_stream();
             return Err(err.to_string());
+        }
+        if is_chunked {
+            let _ = self.writer.set_write_timeout(None);
         }
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -267,6 +344,11 @@ impl UnixSocketHubClient {
             match self.read_wire(remaining)? {
                 Some(HubWireMessage::Response { id: got, response }) if got == id => {
                     return Ok(response);
+                }
+                Some(HubWireMessage::Chunk(chunk)) => {
+                    if let Some(response) = self.handle_chunk_during_await(id, chunk)? {
+                        return Ok(response);
+                    }
                 }
                 Some(HubWireMessage::Event { event }) => self.queued_events.push_back(event),
                 Some(_) => {}
@@ -363,6 +445,33 @@ impl HubClient for UnixSocketHubClient {
             };
             match self.read_wire(remaining)? {
                 Some(HubWireMessage::Event { event }) => return Ok(Some(event)),
+                Some(HubWireMessage::Chunk(chunk)) => match chunk.chunk_kind {
+                    TransportChunkKind::Event => match self.event_assembler.push(chunk) {
+                        Ok(ChunkStep::Pending | ChunkStep::IgnoredAborted) => continue,
+                        Ok(ChunkStep::Complete { payload, .. }) => {
+                            let event =
+                                serde_json::from_slice::<HubEvent>(&payload).map_err(|e| {
+                                    self.reset_broken_stream();
+                                    format!("invalid chunked Hub event: {e}")
+                                })?;
+                            return Ok(Some(event));
+                        }
+                        Err((_, err)) => {
+                            self.reset_broken_stream();
+                            return Err(err);
+                        }
+                    },
+                    TransportChunkKind::Response => {
+                        if timeout.is_zero() {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    TransportChunkKind::Request => {
+                        self.reset_broken_stream();
+                        return Err("Unexpected Request chunk from Penguins Hub.".into());
+                    }
+                },
                 Some(HubWireMessage::Response { .. } | HubWireMessage::Request { .. }) => {
                     if timeout.is_zero() {
                         return Ok(None);

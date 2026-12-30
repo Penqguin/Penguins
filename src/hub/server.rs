@@ -100,6 +100,7 @@ pub struct HubServer {
     pub(super) socket_path: PathBuf,
     pub(super) stopping: Arc<AtomicBool>,
     pub(super) next_client_id: AtomicU64,
+    pub(super) transport_limits: super::transport::TransportLimits,
 }
 
 impl HubServer {
@@ -147,6 +148,7 @@ impl HubServer {
             socket_path,
             stopping,
             next_client_id: AtomicU64::new(1),
+            transport_limits: super::transport::TransportLimits::default(),
         }
     }
 
@@ -213,6 +215,12 @@ impl HubServer {
         if let Ok(mut core) = self.core.lock() {
             core.local_cli = adapter;
         }
+        self
+    }
+
+    /// Overrides the bounded chunked wire transport limits enforced by this Hub server.
+    pub fn with_transport_limits(mut self, limits: super::transport::TransportLimits) -> Self {
+        self.transport_limits = limits;
         self
     }
 

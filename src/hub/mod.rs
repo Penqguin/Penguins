@@ -12,8 +12,10 @@
 
 pub mod client;
 pub mod server;
+pub mod transport;
 
-const MAX_RESPONSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_REQUEST_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RESPONSE_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 fn is_browse_pane(pane_id: &str) -> bool {
     pane_id == "browse" || pane_id.starts_with("browse-")

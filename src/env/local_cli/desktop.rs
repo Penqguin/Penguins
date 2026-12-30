@@ -10,7 +10,7 @@
 
 use super::super::remote::sanitize_diagnostic;
 pub mod git;
-mod git_config;
+pub(crate) mod git_config;
 pub use git::*;
 
 use super::{CliServiceStatus, CliStatusInfo, LocalCliError, LocalCliOpKind};

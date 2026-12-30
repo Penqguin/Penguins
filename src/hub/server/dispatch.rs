@@ -27,6 +27,19 @@ pub(super) fn handle_request(
     request: HubRequest,
     tx: &SyncSender<HubWireMessage>,
 ) -> HubResponse {
+    match request {
+        HubRequest::ResolveThreadCheckout { env_id, thread_id } => {
+            return handle_resolve_thread_checkout(core, &env_id, &thread_id);
+        }
+        HubRequest::CaptureReviewSnapshot {
+            env_id,
+            thread_id,
+            request,
+        } => {
+            return handle_capture_review_snapshot(core, &env_id, &thread_id, &request);
+        }
+        _ => {}
+    }
     let Ok(mut core) = core.lock() else {
         return HubResponse::Error("Hub state is unavailable".into());
     };
@@ -285,6 +298,9 @@ pub(super) fn handle_request(
         HubRequest::GetCapabilities { env_id, refresh } => {
             local_cli_ops::get_capabilities(&core, &env_id, refresh)
         }
+        HubRequest::ResolveThreadCheckout { .. } | HubRequest::CaptureReviewSnapshot { .. } => {
+            unreachable!("handled before locking Hub Core")
+        }
         HubRequest::Shutdown => {
             core.stopping.store(true, Ordering::Relaxed);
             HubResponse::Ok
@@ -298,6 +314,73 @@ pub(super) fn handle_request(
     };
     send_to_targets(&mut core, &outgoing);
     response
+}
+
+fn fetch_local_review_inputs(
+    core: &Arc<Mutex<Core>>,
+    env_id: &str,
+    thread_id: &str,
+) -> Result<
+    (
+        EnvironmentKind,
+        ThreadSnapshotData,
+        crate::env::ShellSnapshot,
+    ),
+    String,
+> {
+    let mut core = core
+        .lock()
+        .map_err(|_| "Hub state is unavailable".to_owned())?;
+    let env = core
+        .environments
+        .get_mut(env_id)
+        .ok_or_else(|| format!("Unknown environment `{env_id}`."))?;
+    let kind = env.summary().kind;
+    if kind != EnvironmentKind::Local || env_id != "local" {
+        return Err(format!(
+            "Local review is unavailable for Environment `{env_id}` (remote review is deferred; zero local fallback)."
+        ));
+    }
+    let thread = env.fetch_thread(thread_id).map_err(|e| e.to_string())?;
+    let shell = env.fetch_shell().map_err(|e| e.to_string())?;
+    Ok((kind, thread, shell))
+}
+
+fn handle_resolve_thread_checkout(
+    core: &Arc<Mutex<Core>>,
+    env_id: &str,
+    thread_id: &str,
+) -> HubResponse {
+    let (kind, thread, shell) = match fetch_local_review_inputs(core, env_id, thread_id) {
+        Ok(inputs) => inputs,
+        Err(err) => return HubResponse::Error(err),
+    };
+    match crate::review::resolve_thread_checkout(
+        env_id,
+        kind,
+        &thread,
+        &shell,
+        &crate::review::SnapshotLimits::default(),
+    ) {
+        Ok((resolved, _)) => HubResponse::ThreadCheckout(resolved),
+        Err(err) => HubResponse::Error(err.to_string()),
+    }
+}
+
+fn handle_capture_review_snapshot(
+    core: &Arc<Mutex<Core>>,
+    env_id: &str,
+    thread_id: &str,
+    request: &crate::review::ReviewSnapshotRequest,
+) -> HubResponse {
+    let (kind, thread, shell) = match fetch_local_review_inputs(core, env_id, thread_id) {
+        Ok(inputs) => inputs,
+        Err(err) => return HubResponse::Error(err),
+    };
+    match crate::review::capture_review_snapshot(env_id, kind, &thread, &shell, request) {
+        Ok(snapshot) => HubResponse::ReviewSnapshot(Box::new(snapshot)),
+        Err(err) => HubResponse::Error(err.to_string()),
+    }
 }
 
 pub(super) fn sync_env_summary(
