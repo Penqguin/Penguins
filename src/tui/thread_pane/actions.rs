@@ -230,21 +230,12 @@ impl ThreadPane {
                 if argument.is_empty() {
                     self.open_project_picker(client)?;
                 } else {
-                    client.request(HubRequest::ThreadCommand(ThreadCommand::AddProject {
-                        env_id: self.env_id.clone(),
-                        path: argument,
-                    }))?;
+                    self.register_project(self.env_id.clone(), Some(argument), client);
                 }
             }
             Command::AddProject => {
-                let cwd = std::env::current_dir()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| self.project_root.clone());
-                client.request(HubRequest::ThreadCommand(ThreadCommand::AddProject {
-                    env_id: self.env_id.clone(),
-                    path: cwd,
-                }))?;
-                self.set_toast("Registered current directory");
+                let path = (!argument.is_empty()).then_some(argument);
+                self.register_project(self.env_id.clone(), path, client);
             }
             Command::Projects => self.handle_projects_command(&argument, client)?,
             Command::Workflows => self.handle_workflows_command(&argument, client)?,
@@ -364,11 +355,7 @@ impl ThreadPane {
                     self.switch_thread(env_id, None, Some(project_id), client)?;
                 }
                 ProjectModalChoice::RegisterCwd { env_id, path } => {
-                    client.request(HubRequest::ThreadCommand(ThreadCommand::AddProject {
-                        env_id,
-                        path,
-                    }))?;
-                    self.set_toast("Registered project directory");
+                    self.register_project(env_id, Some(path), client);
                 }
             },
             ModalResult::Skill(name) => {

@@ -19,6 +19,72 @@ pub(super) fn remote_read_only_guard(core: &Core, env_id: &str, operation: &str)
         })
 }
 
+pub(super) fn dispatch_add_project(
+    core: &mut Core,
+    env_id: &str,
+    raw_path: &str,
+    outgoing: &mut Vec<(OutboundTarget, HubEvent)>,
+) -> HubResponse {
+    if let Some(reason) = remote_read_only_guard(core, env_id, "add_project") {
+        return HubResponse::Error(reason);
+    }
+    if !core.environments.contains_key(env_id) {
+        return HubResponse::Error("Unknown environment".into());
+    }
+    let path = match crate::files::resolve_project_directory(raw_path, None) {
+        Ok(resolved) => resolved,
+        Err(reason) => return HubResponse::Error(reason),
+    };
+    let project = match core
+        .environments
+        .get_mut(env_id)
+        .expect("checked environment exists")
+        .add_project(&path)
+    {
+        Ok(project) => project,
+        Err(err) => {
+            super::dispatch::sync_env_summary(core, env_id, outgoing);
+            return HubResponse::Error(err.to_string());
+        }
+    };
+    let shell = match core
+        .environments
+        .get_mut(env_id)
+        .expect("checked environment exists")
+        .fetch_shell()
+    {
+        Ok(shell) => shell,
+        Err(err) => {
+            super::dispatch::sync_env_summary(core, env_id, outgoing);
+            return HubResponse::Error(format!(
+                "Registered project `{}` ({}) in T3, but failed to refresh project list: {err}",
+                project.title, project.workspace_root
+            ));
+        }
+    };
+    core.triage.update_shell(env_id, shell);
+    let snapshot = core.triage.sidebar_snapshot();
+    let present = snapshot.projects.iter().any(|p| {
+        p.env_id == env_id
+            && (p.id == project.id
+                || crate::files::paths_refer_to_same_dir(
+                    &p.workspace_root,
+                    &project.workspace_root,
+                ))
+    });
+    outgoing.push((
+        OutboundTarget::AllSidebars,
+        HubEvent::SidebarUpdated(snapshot),
+    ));
+    if !present {
+        return HubResponse::Error(format!(
+            "Project `{}` ({}) was not found in the refreshed project list.",
+            project.title, project.workspace_root
+        ));
+    }
+    HubResponse::Ok
+}
+
 pub(super) fn dispatch_create_thread(
     core: &mut Core,
     spec: CreateThreadSpec,

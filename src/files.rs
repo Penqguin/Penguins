@@ -3,7 +3,130 @@
 //! Ignores build/VCS noise directories (`.git`, `target`, `node_modules`, etc.) and ranks
 //! exact/prefix/substring/subsequence matches deterministically.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Resolves and validates a user-supplied project directory path.
+///
+/// Supports spaces, leading `~` / `~/`, and relative paths (resolved against `base_dir`, or
+/// the current working directory when `base_dir` is `None`). Matching outer single or double
+/// quotes are stripped when the literal quoted string does not exist. Returns the canonical
+/// UTF-8 absolute path for an existing directory.
+pub fn resolve_project_directory(
+    raw_path: &str,
+    base_dir: Option<&Path>,
+) -> Result<String, String> {
+    // Canonical paths travel through multiple validation layers. A trailing
+    // space can distinguish two sibling directories.
+    let trimmed = if Path::new(raw_path).is_absolute() {
+        raw_path
+    } else {
+        raw_path.trim()
+    };
+    if trimmed.is_empty() {
+        return Err("Project path cannot be empty.".into());
+    }
+    let literal = expand_project_path(trimmed, base_dir);
+    let candidate = match &literal {
+        Ok(path) if path.exists() || unquoted_slice(trimmed).is_none() => path.clone(),
+        _ => {
+            if let Some(inner) = unquoted_slice(trimmed) {
+                if inner.is_empty() {
+                    return Err("Project path cannot be empty.".into());
+                }
+                expand_project_path(inner, base_dir)?
+            } else {
+                literal?
+            }
+        }
+    };
+    let metadata = std::fs::metadata(&candidate).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("Directory does not exist: {}", candidate.display())
+        }
+        _ => format!("Cannot access directory {}: {err}", candidate.display()),
+    })?;
+    if !metadata.is_dir() {
+        return Err(format!("Not a directory: {}", candidate.display()));
+    }
+    let canonical = std::fs::canonicalize(&candidate)
+        .map_err(|err| format!("Cannot resolve directory {}: {err}", candidate.display()))?;
+    if !canonical.is_dir() {
+        return Err(format!("Not a directory: {}", canonical.display()));
+    }
+    canonical
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("Directory path is not valid UTF-8: {}", canonical.display()))
+}
+
+fn unquoted_slice(value: &str) -> Option<&str> {
+    if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        Some(&value[1..value.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn expand_project_path(input: &str, base_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let expanded = if input == "~" {
+        home_dir()?
+    } else if let Some(rest) = input.strip_prefix("~/") {
+        home_dir()?.join(rest.trim_start_matches('/'))
+    } else if input.starts_with('~') {
+        return Err(format!(
+            "Unsupported home prefix in `{input}`; use `~/` or an absolute path."
+        ));
+    } else {
+        PathBuf::from(input)
+    };
+    if expanded.is_absolute() {
+        Ok(expanded)
+    } else {
+        let base = match base_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => std::env::current_dir().map_err(|err| {
+                format!("Could not resolve relative path `{input}`: current directory is unavailable ({err}).")
+            })?,
+        };
+        Ok(base.join(expanded))
+    }
+}
+
+fn home_dir() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "Could not determine home directory ($HOME is not set).".into())
+}
+
+/// Returns `true` when two directory paths refer to the same directory after trimming
+/// trailing slashes and canonicalizing existing paths (handling symlinks such as macOS
+/// `/var` vs `/private/var`).
+pub fn paths_refer_to_same_dir(a: &str, b: &str) -> bool {
+    fn trim_root(path: &str) -> &str {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() && !path.is_empty() {
+            "/"
+        } else {
+            trimmed
+        }
+    }
+    let clean_a = trim_root(a);
+    let clean_b = trim_root(b);
+    if clean_a.is_empty() || clean_b.is_empty() {
+        return false;
+    }
+    if clean_a == clean_b {
+        return true;
+    }
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(ca), Ok(cb)) if ca == cb
+    )
+}
 
 /// Replaces a leading `$HOME` prefix with `~` for compact display in headers and pickers.
 pub fn shorten_path(path: &str) -> String {

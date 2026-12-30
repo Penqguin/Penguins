@@ -242,11 +242,15 @@ impl LocalEnvironment {
         Ok(())
     }
 
-    fn command(&mut self, command: Value) -> Result<Value, EnvironmentError> {
-        let values = self.rpc("orchestration.dispatchCommand", command)?;
+    fn rpc_checked(&mut self, method: &str, payload: Value) -> Result<Value, EnvironmentError> {
+        let values = self.rpc(method, payload)?;
         let exit = values.last().cloned().unwrap_or(Value::Null);
         classify_rpc_exit(&exit)?;
         Ok(rpc_value(&exit))
+    }
+
+    fn command(&mut self, command: Value) -> Result<Value, EnvironmentError> {
+        self.rpc_checked("orchestration.dispatchCommand", command)
     }
 
     fn try_connect_once(
@@ -432,26 +436,45 @@ impl Environment for LocalEnvironment {
     }
 
     fn add_project(&mut self, path: &str) -> Result<ProjectRecord, EnvironmentError> {
-        let title = std::path::Path::new(path)
+        let resolved = crate::files::resolve_project_directory(path, None)
+            .map_err(EnvironmentError::Rejected)?;
+        let existing_shell = self.fetch_shell()?;
+        if let Some(existing) = existing_shell.projects.into_iter().find(|p| {
+            !p.archived && crate::files::paths_refer_to_same_dir(&p.workspace_root, &resolved)
+        }) {
+            return Ok(existing);
+        }
+        let title = std::path::Path::new(&resolved)
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(path)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&resolved)
             .to_owned();
-        let value = self.command(json!({
-            "type": "project.create",
-            "commandId": command_id(),
-            "projectId": command_id(),
-            "title": title,
-            "workspaceRoot": path,
-            "createdAt": timestamp(),
-        }))?;
-        value_to_project(&value)
-            .or_else(|| {
-                self.fetch_shell()
-                    .ok()?
-                    .projects
-                    .into_iter()
-                    .find(|p| p.workspace_root == path)
+        let new_project_id = command_id();
+        let value = self.rpc_checked(
+            "projects.mutate",
+            json!({
+                "type": "project.create",
+                "commandId": command_id(),
+                "projectId": new_project_id,
+                "title": title,
+                "workspaceRoot": resolved,
+            }),
+        )?;
+        if let Some(project) =
+            value_to_project(&value).or_else(|| value_to_project(&value["project"]))
+        {
+            return Ok(project);
+        }
+        let shell = self.fetch_shell().map_err(|err| {
+            EnvironmentError::Unconfirmed(format!("Project creation could not be confirmed: {err}"))
+        })?;
+        shell
+            .projects
+            .into_iter()
+            .find(|p| {
+                p.id == new_project_id
+                    || crate::files::paths_refer_to_same_dir(&p.workspace_root, &resolved)
             })
             .ok_or_else(|| {
                 EnvironmentError::Unconfirmed("Project creation was not confirmed.".into())

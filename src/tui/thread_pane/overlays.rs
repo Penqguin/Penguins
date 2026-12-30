@@ -2,7 +2,9 @@
 
 use super::ThreadPane;
 use crate::keybindings::ShortcutAction;
-use crate::protocol::{HubClient, HubRequest, HubResponse, SidebarToggleMode, WorkspaceTarget};
+use crate::protocol::{
+    HubClient, HubRequest, HubResponse, SidebarToggleMode, ThreadCommand, WorkspaceTarget,
+};
 use crate::tui::composer::NewThreadOptions;
 use crate::tui::modals::{Modal, ThreadPickerItem, ThreadPickerModal};
 use crate::tui::sidebar::{Sidebar, SidebarRow};
@@ -334,6 +336,102 @@ impl ThreadPane {
                 ..NewThreadOptions::default()
             }
         }
+    }
+
+    pub(super) fn register_project(
+        &mut self,
+        env_id: String,
+        raw_path: Option<String>,
+        client: &mut dyn HubClient,
+    ) {
+        let base_dir = std::env::current_dir().ok().or_else(|| {
+            (!self.project_root.is_empty()).then(|| std::path::PathBuf::from(&self.project_root))
+        });
+        let raw = match raw_path {
+            Some(path) => path,
+            None => match base_dir.as_ref().and_then(|dir| dir.to_str()) {
+                Some(dir) => dir.to_owned(),
+                None if base_dir.is_some() => {
+                    self.set_toast("Current directory path is not valid UTF-8.");
+                    return;
+                }
+                None => {
+                    self.set_toast("Cannot determine current directory to register.");
+                    return;
+                }
+            },
+        };
+        let resolved = match crate::files::resolve_project_directory(&raw, base_dir.as_deref()) {
+            Ok(path) => path,
+            Err(err) => {
+                self.set_toast(err);
+                return;
+            }
+        };
+        match client.request(HubRequest::ThreadCommand(ThreadCommand::AddProject {
+            env_id: env_id.clone(),
+            path: resolved.clone(),
+        })) {
+            Ok(HubResponse::Ok) => self.refresh_projects_after_add(&env_id, &resolved, client),
+            Ok(HubResponse::Error(err)) => {
+                self.set_toast(format!("Failed to register project: {err}"));
+            }
+            Ok(_) => self.set_toast("Failed to register project: unexpected Hub response."),
+            Err(err) => self.set_toast(format!("Failed to register project: {err}")),
+        }
+    }
+
+    fn refresh_projects_after_add(
+        &mut self,
+        env_id: &str,
+        resolved: &str,
+        client: &mut dyn HubClient,
+    ) {
+        let prior_projects = self.projects.clone();
+        self.refresh_sidebar_cache(client);
+        let mut refresh_error = None;
+        if !self.has_registered_project(env_id, resolved) {
+            match client.request(HubRequest::ListProjects {
+                env_id: env_id.to_owned(),
+            }) {
+                Ok(HubResponse::Projects(env_projects)) => {
+                    match client.request(HubRequest::GetSidebarSnapshot) {
+                        Ok(HubResponse::Sidebar(snapshot)) => {
+                            self.apply_sidebar_snapshot(snapshot);
+                        }
+                        _ => {
+                            let mut merged: Vec<_> = prior_projects
+                                .into_iter()
+                                .filter(|p| p.env_id != env_id)
+                                .collect();
+                            merged.extend(env_projects);
+                            self.apply_projects(merged);
+                        }
+                    }
+                }
+                Ok(HubResponse::Error(err)) => refresh_error = Some(err),
+                Ok(_) => refresh_error = Some("unexpected Hub response".into()),
+                Err(err) => refresh_error = Some(err),
+            }
+        }
+        let display = crate::files::shorten_path(resolved);
+        if let Some(err) = refresh_error {
+            self.set_toast(format!(
+                "Registered {display}, but failed to refresh project list: {err}"
+            ));
+        } else if !self.has_registered_project(env_id, resolved) {
+            self.set_toast(format!(
+                "Project {display} was not confirmed in the refreshed project list."
+            ));
+        } else {
+            self.set_toast(format!("Registered project {display}"));
+        }
+    }
+
+    fn has_registered_project(&self, env_id: &str, path: &str) -> bool {
+        self.projects.iter().any(|p| {
+            p.env_id == env_id && crate::files::paths_refer_to_same_dir(&p.workspace_root, path)
+        })
     }
 }
 

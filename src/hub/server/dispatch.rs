@@ -10,8 +10,8 @@ use super::navigation::{
     split_thread_in_tmux, target_chat_pane, toggle_window_sidebar, window_sidebar_state,
 };
 use super::reliability::{
-    dispatch_create_side_chat, dispatch_create_thread, dispatch_send_message, reconcile_send,
-    remote_read_only_guard,
+    dispatch_add_project, dispatch_create_side_chat, dispatch_create_thread, dispatch_send_message,
+    reconcile_send, remote_read_only_guard,
 };
 use super::{Core, OutboundTarget, SubscriberRole};
 use crate::env::{Environment, EnvironmentError};
@@ -772,16 +772,7 @@ fn handle_command(
             outgoing,
         ),
         ThreadCommand::AddProject { env_id, path } => {
-            if let Some(reason) = remote_read_only_guard(core, &env_id, "add_project") {
-                return HubResponse::Error(reason);
-            }
-            match with_env(core, &env_id, |e| e.add_project(&path)) {
-                Ok(_) => {
-                    refresh_shell_snapshot(core, &env_id, outgoing);
-                    HubResponse::Ok
-                }
-                Err(e) => HubResponse::Error(e),
-            }
+            dispatch_add_project(core, &env_id, &path, outgoing)
         }
         ThreadCommand::OpenCompanionShell { env_id, thread_id } => {
             open_companion_shell(core, &env_id, &thread_id, outgoing)

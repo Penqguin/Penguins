@@ -102,8 +102,8 @@ const DEFINITIONS: &[Definition] = &[
         command: Command::AddProject,
         name: "/add-project",
         aliases: &[],
-        argument: ArgSpec::None,
-        help: "Register and open the current directory",
+        argument: ArgSpec::Optional("[path]"),
+        help: "Register a directory (current directory when omitted)",
     },
     Definition {
         command: Command::Projects,

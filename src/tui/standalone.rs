@@ -457,13 +457,43 @@ impl StandaloneHubClient {
                 remove_clean_worktree,
                 ..
             } => self.archive_or_delete(&thread_id, true, remove_clean_worktree),
-            ThreadCommand::AddProject { path, .. } => match self.env.add_project(&path) {
-                Ok(_) => {
-                    let _ = self.refresh_shell();
-                    Ok(HubResponse::Ok)
+            ThreadCommand::AddProject { path, .. } => {
+                let path = if self.env.summary().kind == EnvironmentKind::Local {
+                    match crate::files::resolve_project_directory(&path, None) {
+                        Ok(resolved) => resolved,
+                        Err(err) => return Ok(HubResponse::Error(err)),
+                    }
+                } else {
+                    path
+                };
+                match self.env.add_project(&path) {
+                    Ok(project) => {
+                        if let Err(err) = self.refresh_shell() {
+                            return Ok(HubResponse::Error(format!(
+                                "Registered project `{}` ({}) in T3, but failed to refresh project list: {err}",
+                                project.title, project.workspace_root
+                            )));
+                        }
+                        let env_id = self.env.id();
+                        let present = self.triage.sidebar_snapshot().projects.iter().any(|p| {
+                            p.env_id == env_id
+                                && (p.id == project.id
+                                    || crate::files::paths_refer_to_same_dir(
+                                        &p.workspace_root,
+                                        &project.workspace_root,
+                                    ))
+                        });
+                        if !present {
+                            return Ok(HubResponse::Error(format!(
+                                "Project `{}` ({}) was not found in the refreshed project list.",
+                                project.title, project.workspace_root
+                            )));
+                        }
+                        Ok(HubResponse::Ok)
+                    }
+                    Err(err) => Ok(HubResponse::Error(err.to_string())),
                 }
-                Err(err) => Ok(HubResponse::Error(err.to_string())),
-            },
+            }
         }
     }
 }

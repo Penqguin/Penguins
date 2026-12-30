@@ -567,9 +567,10 @@ impl ProjectPickerModal {
     pub fn new(projects: Vec<SidebarProjectNode>, default_env_id: String, cwd: String) -> Self {
         let cwd_clean = cwd.trim_end_matches('/');
         let cwd_registered = !cwd_clean.is_empty()
-            && projects
-                .iter()
-                .any(|p| p.workspace_root.trim_end_matches('/') == cwd_clean);
+            && projects.iter().any(|p| {
+                p.env_id == default_env_id
+                    && crate::files::paths_refer_to_same_dir(&p.workspace_root, &cwd)
+            });
         let mut entries = Vec::new();
         if !cwd_clean.is_empty() && !cwd_registered {
             entries.push(ProjectEntry::RegisterCwd {

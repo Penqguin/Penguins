@@ -55,6 +55,28 @@ fn completion_uses_dispatch_names_and_project_availability() {
     assert!(!parse("/activity   ").available(false));
     assert!(parse("/activity is:blocked").available(false));
 
+    let add_project = matching("/add-project", false);
+    assert_eq!(add_project.len(), 1);
+    assert_eq!(add_project[0].command, Command::AddProject);
+    assert!(add_project[0].runs_immediately());
+    assert!(add_project[0].has_argument());
+    assert!(add_project[0].accepts(""));
+    assert!(add_project[0].accepts("~/My Projects/app"));
+    assert!(add_project[0].accepts("./sub dir"));
+    assert!(
+        matches!(parse("/add-project"), Intent::Command(entry, "") if entry.command == Command::AddProject)
+    );
+    assert!(
+        matches!(parse("/add-project   "), Intent::Command(entry, "") if entry.command == Command::AddProject)
+    );
+    assert!(
+        matches!(parse("/add-project ~/My Projects/app  "), Intent::Command(entry, "~/My Projects/app") if entry.command == Command::AddProject)
+    );
+    assert!(parse("/add-project").available(false));
+    assert!(parse("/add-project ./sub").available(false));
+    assert!(parse("/add-project").available(true));
+    assert!(help().contains("/add-project [path]"));
+
     let usage = matching("/usage", false);
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].command, Command::Usage);
