@@ -25,6 +25,7 @@ use crate::state::WorkspaceState;
 use crate::theme::Theme;
 use crate::tui::composer::{ComposerState, NewThreadOptions};
 use crate::tui::modals::{Modal, PendingRequestCard};
+use crate::tui::review::{ReviewRenderMode, ReviewWorkspace};
 use crate::tui::side_chat::SideChatState;
 use crate::tui::sidebar::Sidebar;
 use crate::tui::tree::TreeModal;
@@ -59,6 +60,7 @@ pub enum PaneFocus {
 
 struct RenderedItem {
     activity_id: Option<String>,
+    completed_run_id: Option<String>,
     copy_text: String,
     code_blocks: Vec<String>,
     is_assistant: bool,
@@ -126,6 +128,7 @@ pub struct ThreadPane {
     pub sidebar_width: u16,
     pub default_side_chat_width: u16,
     pub left_sidebar_overlay: Option<Sidebar>,
+    pub review: ReviewWorkspace,
     pub state: WorkspaceState,
     pub mouse_enabled: bool,
     pub in_tmux: bool,
@@ -160,6 +163,7 @@ pub struct ThreadPane {
     composer_area: Rect,
     new_messages_badge_area: Rect,
     item_hitboxes: Vec<ItemHitbox>,
+    review_turn_hitboxes: Vec<(Rect, String)>,
     rendered_items_cache: Vec<RenderedItem>,
     total_wrapped_lines: usize,
     viewport_height: usize,
@@ -236,6 +240,7 @@ impl ThreadPane {
         let mut side_chat = SideChatState::new(config.side_chat_width);
         side_chat.composer.shortcuts = shortcuts.labels.clone();
         let show_startup_art = thread_id.is_none();
+        let persist_review = state.backing_path().is_some();
         Self {
             pane_id,
             env_id,
@@ -263,6 +268,11 @@ impl ThreadPane {
             sidebar_width: config.sidebar_width,
             default_side_chat_width: config.side_chat_width.max(30),
             left_sidebar_overlay: None,
+            review: ReviewWorkspace::new(
+                ReviewRenderMode::StandaloneFullscreen,
+                config.mouse,
+                persist_review,
+            ),
             state,
             mouse_enabled: config.mouse,
             in_tmux,
@@ -295,6 +305,7 @@ impl ThreadPane {
             composer_area: Rect::default(),
             new_messages_badge_area: Rect::default(),
             item_hitboxes: Vec::new(),
+            review_turn_hitboxes: Vec::new(),
             rendered_items_cache: Vec::new(),
             total_wrapped_lines: 0,
             viewport_height: 1,
@@ -670,6 +681,7 @@ impl ThreadPane {
         self.composer_area = Rect::default();
         self.new_messages_badge_area = Rect::default();
         self.item_hitboxes.clear();
+        self.review_turn_hitboxes.clear();
         self.rendered_items_cache.clear();
         self.total_wrapped_lines = 0;
         self.viewport_height = 1;
@@ -741,6 +753,9 @@ impl ThreadPane {
             let _ = self.subscribe_side_chat(None, client);
         }
         self.save_workspace_state();
+        if let Some(ref tid) = self.thread_id {
+            self.review.follow_thread(&self.env_id, tid, client);
+        }
         Ok(())
     }
 
@@ -832,6 +847,25 @@ impl ThreadPane {
             }
             HubEvent::NewSideChat => {
                 self.open_new_side_chat(client)?;
+            }
+            HubEvent::OpenReviewTarget {
+                env_id,
+                thread_id,
+                scope,
+                fallback_turn_id,
+            } => {
+                if let Err(err) = self.review.open_respecting_pin(
+                    &env_id,
+                    &thread_id,
+                    scope,
+                    fallback_turn_id,
+                    client,
+                ) {
+                    self.set_toast(err);
+                }
+            }
+            HubEvent::FollowReviewTarget { env_id, thread_id } => {
+                self.review.follow_thread(&env_id, &thread_id, client);
             }
             HubEvent::SidebarUpdated(sidebar) => {
                 self.apply_sidebar_snapshot(sidebar);

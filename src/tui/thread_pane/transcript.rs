@@ -16,6 +16,11 @@ impl ThreadPane {
         if area.height == 0 || area.width == 0 {
             return;
         }
+        if self.review.is_open() {
+            self.last_area = area;
+            self.review.render(frame, area);
+            return;
+        }
         let prev_width = self.last_area.width;
         let was_overlay = prev_width > 0
             && self
@@ -310,8 +315,14 @@ impl ThreadPane {
 
     fn render_transcript(&mut self, area: Rect, frame: &mut Frame<'_>) {
         self.item_hitboxes.clear();
+        self.review_turn_hitboxes.clear();
         self.new_messages_badge_area = Rect::default();
         if area.height == 0 || area.width == 0 {
+            return;
+        }
+        if self.review.is_open() {
+            self.last_area = area;
+            self.review.render(frame, area);
             return;
         }
 
@@ -319,14 +330,18 @@ impl ThreadPane {
         self.rendered_items_cache = items;
 
         let width = area.width.max(8) as usize;
-        let mut wrapped_rows: Vec<(usize, Option<String>, Line<'static>)> = Vec::new();
+        let mut wrapped_rows: Vec<(usize, Option<String>, Option<String>, Line<'static>)> =
+            Vec::new();
         for (item_idx, item) in self.rendered_items_cache.iter().enumerate() {
             let is_focused =
                 self.focus == PaneFocus::Transcript && self.focused_item_idx == Some(item_idx);
+            let total_lines = item.lines.len();
             for (line_pos, line) in item.lines.iter().enumerate() {
                 let continuation = continuation_for_line(line, self.theme);
                 let mut wrapped =
                     wrap_styled_line(line, width.saturating_sub(2).max(4), &continuation);
+                let is_review_action_line =
+                    item.completed_run_id.is_some() && line_pos + 1 == total_lines;
                 for wline in wrapped.drain(..) {
                     let mut spans = Vec::with_capacity(wline.spans.len() + 1);
                     if is_focused {
@@ -336,7 +351,17 @@ impl ThreadPane {
                         ));
                     }
                     spans.extend(wline.spans);
-                    wrapped_rows.push((item_idx, item.activity_id.clone(), Line::from(spans)));
+                    let review_run = if is_review_action_line {
+                        item.completed_run_id.clone()
+                    } else {
+                        None
+                    };
+                    wrapped_rows.push((
+                        item_idx,
+                        item.activity_id.clone(),
+                        review_run,
+                        Line::from(spans),
+                    ));
                 }
             }
         }
@@ -353,8 +378,12 @@ impl ThreadPane {
         let visible_lines: Vec<Line<'static>> = wrapped_rows[start..end]
             .iter()
             .enumerate()
-            .map(|(row_offset, (item_idx, act_id, line))| {
+            .map(|(row_offset, (item_idx, act_id, review_run, line))| {
                 let screen_y = area.y + row_offset as u16;
+                if let Some(run_id) = review_run {
+                    self.review_turn_hitboxes
+                        .push((Rect::new(area.x, screen_y, area.width, 1), run_id.clone()));
+                }
                 if let Some(last) = self.item_hitboxes.last_mut()
                     && last.item_idx == *item_idx
                     && last.y_end == screen_y
@@ -460,6 +489,7 @@ impl ThreadPane {
             lines.extend(welcome);
             return vec![RenderedItem {
                 activity_id: None,
+                completed_run_id: None,
                 copy_text: String::new(),
                 code_blocks: Vec::new(),
                 is_assistant: false,
@@ -467,17 +497,34 @@ impl ThreadPane {
             }];
         };
 
+        let mut last_completed_msg_by_run: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for (idx, msg) in snap.messages.iter().enumerate() {
+            if msg.role == "assistant"
+                && !msg.streaming
+                && let Some(rid) = msg.run_id.as_deref()
+                && snap.meta.active_run_id.as_deref() != Some(rid)
+            {
+                last_completed_msg_by_run.insert(rid, idx);
+            }
+        }
+
         let mut items = Vec::new();
         let mut rendered_runs: BTreeSet<String> = BTreeSet::new();
 
-        for msg in &snap.messages {
+        for (msg_idx, msg) in snap.messages.iter().enumerate() {
             if msg.role == "assistant"
                 && let Some(rid) = &msg.run_id
                 && rendered_runs.insert(rid.clone())
             {
                 self.push_run_activity(rid, &snap.activity, &mut items);
             }
-            items.push(self.render_message_item(msg));
+            let completed_run_id = msg
+                .run_id
+                .as_deref()
+                .filter(|rid| last_completed_msg_by_run.get(rid).copied() == Some(msg_idx))
+                .map(str::to_owned);
+            items.push(self.render_message_item(msg, completed_run_id));
         }
 
         // Trailing activity entries for active or unmatched runs.
@@ -495,6 +542,7 @@ impl ThreadPane {
         if items.is_empty() {
             items.push(RenderedItem {
                 activity_id: None,
+                completed_run_id: None,
                 copy_text: String::new(),
                 code_blocks: Vec::new(),
                 is_assistant: false,
@@ -524,7 +572,11 @@ impl ThreadPane {
         }
     }
 
-    fn render_message_item(&self, msg: &TranscriptMessage) -> RenderedItem {
+    fn render_message_item(
+        &self,
+        msg: &TranscriptMessage,
+        completed_run_id: Option<String>,
+    ) -> RenderedItem {
         let clean = terminal_text(&msg.text);
         let code_blocks = extract_code_blocks(&clean);
         match msg.role.as_str() {
@@ -543,6 +595,7 @@ impl ThreadPane {
                 }
                 RenderedItem {
                     activity_id: None,
+                    completed_run_id: None,
                     copy_text: msg.text.clone(),
                     code_blocks,
                     is_assistant: false,
@@ -559,9 +612,15 @@ impl ThreadPane {
                 ));
                 if msg.streaming {
                     lines.push(Line::styled("  …streaming", self.theme.dim()));
+                } else if completed_run_id.is_some() {
+                    lines.push(Line::styled(
+                        "  [Review Turn · r] (Thread scope; attribution unavailable)",
+                        self.theme.dim(),
+                    ));
                 }
                 RenderedItem {
                     activity_id: None,
+                    completed_run_id,
                     copy_text: msg.text.clone(),
                     code_blocks,
                     is_assistant: true,
@@ -570,6 +629,7 @@ impl ThreadPane {
             }
             _ => RenderedItem {
                 activity_id: None,
+                completed_run_id: None,
                 copy_text: msg.text.clone(),
                 code_blocks,
                 is_assistant: false,
@@ -739,6 +799,7 @@ impl ThreadPane {
         }
         RenderedItem {
             activity_id: Some(entry.id.clone()),
+            completed_run_id: None,
             copy_text,
             code_blocks: Vec::new(),
             is_assistant: false,

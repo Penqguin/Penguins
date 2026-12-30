@@ -1,4 +1,5 @@
 pub(super) mod local_cli_ops;
+mod review_ops;
 mod thread_ops;
 
 use super::ipc::{
@@ -29,14 +30,14 @@ pub(super) fn handle_request(
 ) -> HubResponse {
     match request {
         HubRequest::ResolveThreadCheckout { env_id, thread_id } => {
-            return handle_resolve_thread_checkout(core, &env_id, &thread_id);
+            return review_ops::handle_resolve_thread_checkout(core, &env_id, &thread_id);
         }
         HubRequest::CaptureReviewSnapshot {
             env_id,
             thread_id,
             request,
         } => {
-            return handle_capture_review_snapshot(core, &env_id, &thread_id, &request);
+            return review_ops::handle_capture_review_snapshot(core, &env_id, &thread_id, &request);
         }
         _ => {}
     }
@@ -75,19 +76,35 @@ pub(super) fn handle_request(
             };
             match result {
                 Ok(thread) => {
+                    let prev_target = core.subscribers.iter().find_map(|s| match &s.role {
+                        SubscriberRole::ThreadPane {
+                            env_id: pe,
+                            thread_id: pt,
+                            ..
+                        } if s.id == client_id => Some((pe.clone(), pt.clone())),
+                        _ => None,
+                    });
                     register_subscriber(
                         &mut core,
                         client_id,
                         SubscriberRole::ThreadPane {
                             pane_id,
                             is_browse,
-                            env_id,
-                            thread_id,
+                            env_id: env_id.clone(),
+                            thread_id: thread_id.clone(),
                             side_env_id: None,
                             side_thread_id: None,
                         },
                         tx,
                     );
+                    if let Some(tid) = thread_id
+                        && prev_target.as_ref().is_some_and(|(pe, pt)| {
+                            pe != &env_id || pt.as_deref() != Some(tid.as_str())
+                        })
+                    {
+                        let win = resolve_client_window(&core, client_id, None);
+                        review_ops::notify_review_follow(&core, win, env_id, tid, &mut outgoing);
+                    }
                     HubResponse::Thread(thread)
                 }
                 Err(e) => {
@@ -189,6 +206,15 @@ pub(super) fn handle_request(
         }
         HubRequest::NotifyPaneFocus { pane_id, window_id } => {
             record_pane_focus(&mut core, client_id, &pane_id, window_id.as_deref());
+            if let Some((env_id, Some(tid))) = core.subscribers.iter().find_map(|s| match &s.role {
+                SubscriberRole::ThreadPane {
+                    env_id, thread_id, ..
+                } if s.id == client_id => Some((env_id.clone(), thread_id.clone())),
+                _ => None,
+            }) {
+                let win = resolve_client_window(&core, client_id, window_id.as_deref());
+                review_ops::notify_review_follow(&core, win, env_id, tid, &mut outgoing);
+            }
             HubResponse::Ok
         }
         HubRequest::BindClientWindow {
@@ -266,6 +292,13 @@ pub(super) fn handle_request(
             let target_thread = core.triage.primary_thread_for_project(&env_id, &project_id);
             if let Some(ref tid) = target_thread {
                 core.triage.set_focused_thread(Some(tid.clone()));
+                review_ops::notify_review_follow(
+                    &core,
+                    win.clone(),
+                    env_id.clone(),
+                    tid.clone(),
+                    &mut outgoing,
+                );
             }
             route_switch_target(
                 &core,
@@ -301,6 +334,57 @@ pub(super) fn handle_request(
         HubRequest::ResolveThreadCheckout { .. } | HubRequest::CaptureReviewSnapshot { .. } => {
             unreachable!("handled before locking Hub Core")
         }
+        HubRequest::SubscribeReview {
+            pane_id,
+            env_id,
+            thread_id,
+        } => review_ops::handle_subscribe_review(
+            client_id,
+            &mut core,
+            pane_id,
+            env_id,
+            thread_id,
+            tx,
+            &mut outgoing,
+        ),
+        HubRequest::OpenReview {
+            window_id,
+            env_id,
+            thread_id,
+            scope,
+            fallback_turn_id,
+        } => review_ops::handle_open_review(
+            client_id,
+            &mut core,
+            review_ops::OpenReviewArgs {
+                window_id: window_id.as_deref(),
+                env_id,
+                thread_id,
+                scope,
+                fallback_turn_id,
+            },
+            &mut outgoing,
+        ),
+        HubRequest::ToggleReviewFullscreen {
+            window_id,
+            tmux_pane_id,
+        } => review_ops::handle_toggle_review_fullscreen(
+            client_id,
+            &mut core,
+            window_id.as_deref(),
+            tmux_pane_id.as_deref(),
+        ),
+        HubRequest::ReturnFromReview {
+            window_id,
+            tmux_pane_id,
+            close_pane,
+        } => review_ops::handle_return_from_review(
+            client_id,
+            &mut core,
+            window_id.as_deref(),
+            tmux_pane_id.as_deref(),
+            close_pane,
+        ),
         HubRequest::Shutdown => {
             core.stopping.store(true, Ordering::Relaxed);
             HubResponse::Ok
@@ -314,73 +398,6 @@ pub(super) fn handle_request(
     };
     send_to_targets(&mut core, &outgoing);
     response
-}
-
-fn fetch_local_review_inputs(
-    core: &Arc<Mutex<Core>>,
-    env_id: &str,
-    thread_id: &str,
-) -> Result<
-    (
-        EnvironmentKind,
-        ThreadSnapshotData,
-        crate::env::ShellSnapshot,
-    ),
-    String,
-> {
-    let mut core = core
-        .lock()
-        .map_err(|_| "Hub state is unavailable".to_owned())?;
-    let env = core
-        .environments
-        .get_mut(env_id)
-        .ok_or_else(|| format!("Unknown environment `{env_id}`."))?;
-    let kind = env.summary().kind;
-    if kind != EnvironmentKind::Local || env_id != "local" {
-        return Err(format!(
-            "Local review is unavailable for Environment `{env_id}` (remote review is deferred; zero local fallback)."
-        ));
-    }
-    let thread = env.fetch_thread(thread_id).map_err(|e| e.to_string())?;
-    let shell = env.fetch_shell().map_err(|e| e.to_string())?;
-    Ok((kind, thread, shell))
-}
-
-fn handle_resolve_thread_checkout(
-    core: &Arc<Mutex<Core>>,
-    env_id: &str,
-    thread_id: &str,
-) -> HubResponse {
-    let (kind, thread, shell) = match fetch_local_review_inputs(core, env_id, thread_id) {
-        Ok(inputs) => inputs,
-        Err(err) => return HubResponse::Error(err),
-    };
-    match crate::review::resolve_thread_checkout(
-        env_id,
-        kind,
-        &thread,
-        &shell,
-        &crate::review::SnapshotLimits::default(),
-    ) {
-        Ok((resolved, _)) => HubResponse::ThreadCheckout(resolved),
-        Err(err) => HubResponse::Error(err.to_string()),
-    }
-}
-
-fn handle_capture_review_snapshot(
-    core: &Arc<Mutex<Core>>,
-    env_id: &str,
-    thread_id: &str,
-    request: &crate::review::ReviewSnapshotRequest,
-) -> HubResponse {
-    let (kind, thread, shell) = match fetch_local_review_inputs(core, env_id, thread_id) {
-        Ok(inputs) => inputs,
-        Err(err) => return HubResponse::Error(err),
-    };
-    match crate::review::capture_review_snapshot(env_id, kind, &thread, &shell, request) {
-        Ok(snapshot) => HubResponse::ReviewSnapshot(Box::new(snapshot)),
-        Err(err) => HubResponse::Error(err.to_string()),
-    }
 }
 
 pub(super) fn sync_env_summary(
@@ -444,6 +461,13 @@ fn handle_action(
             match core.triage.next_blocked(current_thread_id.as_deref()) {
                 Some(next) => {
                     core.triage.set_focused_thread(Some(next.thread_id.clone()));
+                    review_ops::notify_review_follow(
+                        core,
+                        win.clone(),
+                        next.env_id.clone(),
+                        next.thread_id.clone(),
+                        outgoing,
+                    );
                     route_switch_target(
                         core,
                         win.as_deref(),
@@ -483,6 +507,13 @@ fn handle_action(
             }
             core.triage.set_focused_thread(Some(thread_id.clone()));
             let _ = focus_last_chat(core, win.as_deref());
+            review_ops::notify_review_follow(
+                core,
+                win.clone(),
+                env_id.clone(),
+                thread_id.clone(),
+                outgoing,
+            );
             route_switch_target(
                 core,
                 win.as_deref(),
@@ -508,6 +539,13 @@ fn handle_action(
             core.triage
                 .set_focused_thread(Some(parent_thread_id.clone()));
             let _ = focus_last_chat(core, win.as_deref());
+            review_ops::notify_review_follow(
+                core,
+                win.clone(),
+                env_id.clone(),
+                parent_thread_id.clone(),
+                outgoing,
+            );
             route_switch_target(
                 core,
                 win.as_deref(),
@@ -526,6 +564,13 @@ fn handle_action(
         }
         SidebarAction::Peek { env_id, thread_id } => {
             let win = resolve_client_window(core, client_id, None);
+            review_ops::notify_review_follow(
+                core,
+                win.clone(),
+                env_id.clone(),
+                thread_id.clone(),
+                outgoing,
+            );
             route_switch_target(
                 core,
                 win.as_deref(),
@@ -603,6 +648,18 @@ fn handle_action(
         SidebarAction::OpenShell { env_id, thread_id } => {
             open_companion_shell(core, &env_id, &thread_id, outgoing)
         }
+        SidebarAction::OpenReview { env_id, thread_id } => review_ops::handle_open_review(
+            client_id,
+            core,
+            review_ops::OpenReviewArgs {
+                window_id: None,
+                env_id,
+                thread_id,
+                scope: None,
+                fallback_turn_id: None,
+            },
+            outgoing,
+        ),
         SidebarAction::NewThread {
             env_id,
             project_id,

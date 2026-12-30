@@ -105,12 +105,16 @@ impl UnixSocketHubClient {
         }
         if let Some(sub) = self.last_subscription.clone() {
             let sidebar = matches!(sub, HubRequest::SubscribeSidebar);
+            let review = matches!(sub, HubRequest::SubscribeReview { .. });
             let browse = matches!(&sub, HubRequest::SubscribeThread { pane_id, .. } if is_browse_pane(pane_id));
             let replay = match self.send_and_await(sub) {
                 Ok(HubResponse::Sidebar(snap)) if sidebar => {
                     Ok(Some(HubEvent::SidebarUpdated(snap)))
                 }
-                Ok(HubResponse::Thread(snap)) if !sidebar => Ok(snap.map(HubEvent::ThreadUpdated)),
+                Ok(HubResponse::Ok) if review => Ok(None),
+                Ok(HubResponse::Thread(snap)) if !sidebar && !review => {
+                    Ok(snap.map(HubEvent::ThreadUpdated))
+                }
                 // The Hub keeps a failed Browse subscription registered for Sidebar switches.
                 Ok(HubResponse::Error(err)) if browse => Ok(Some(HubEvent::Error(err))),
                 Ok(HubResponse::Error(err)) | Err(err) => Err(err),
@@ -361,7 +365,7 @@ impl UnixSocketHubClient {
 impl HubClient for UnixSocketHubClient {
     fn request(&mut self, req: HubRequest) -> Result<HubResponse, String> {
         match &req {
-            HubRequest::SubscribeSidebar => {
+            HubRequest::SubscribeSidebar | HubRequest::SubscribeReview { .. } => {
                 self.last_subscription = Some(req.clone());
                 self.last_side_subscription = None;
             }
@@ -401,6 +405,7 @@ impl HubClient for UnixSocketHubClient {
                 req,
                 HubRequest::Ping
                     | HubRequest::SubscribeSidebar
+                    | HubRequest::SubscribeReview { .. }
                     | HubRequest::SubscribeThread { .. }
                     | HubRequest::SubscribeSideChat { .. }
                     | HubRequest::BindClientWindow { .. }
@@ -412,6 +417,8 @@ impl HubClient for UnixSocketHubClient {
                     | HubRequest::CheckShellJobs { .. }
                     | HubRequest::PollLocalCliJob { .. }
                     | HubRequest::GetCapabilities { .. }
+                    | HubRequest::ResolveThreadCheckout { .. }
+                    | HubRequest::CaptureReviewSnapshot { .. }
             ) && self.reconnect().is_ok()
             {
                 res = self.send_and_await(req.clone());

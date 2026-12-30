@@ -492,7 +492,7 @@ impl Sidebar {
         frame.render_widget(
             Paragraph::new(truncate_to_width(
                 &format!(
-                    "{} hide · {} tree · / search · n new · b next!",
+                    "{} hide · {} tree · d review · / search · n new · b next!",
                     self.shortcuts.labels.sidebar, self.shortcuts.labels.tree
                 ),
                 w,

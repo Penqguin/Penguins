@@ -19,10 +19,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PREFS_PATH_ENV: &str = "PENGUINS_REVIEW_PREFS_PATH";
 
+/// Remembered UI layout preferences for Thread code review (Phase 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewLayoutPrefs {
+    pub navigator_open: bool,
+    pub navigator_width: u16,
+}
+
+impl Default for ReviewLayoutPrefs {
+    fn default() -> Self {
+        Self {
+            navigator_open: true,
+            navigator_width: 30,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct PersistedReviewPrefs {
     schema_version: u32,
+    layout: ReviewLayoutPrefs,
     worktrees: BTreeMap<String, WorktreeReviewPrefs>,
 }
 
@@ -30,6 +48,7 @@ impl Default for PersistedReviewPrefs {
     fn default() -> Self {
         Self {
             schema_version: REVIEW_SCHEMA_VERSION,
+            layout: ReviewLayoutPrefs::default(),
             worktrees: BTreeMap::new(),
         }
     }
@@ -230,6 +249,46 @@ pub fn save_preferred_scope_at(
             );
         }
         write_private_atomic(locked_path, &store)
+    })
+}
+
+/// Loads remembered review layout preferences from [`default_prefs_path`].
+pub fn load_review_layout_prefs() -> ReviewLayoutPrefs {
+    let Some(path) = default_prefs_path() else {
+        return ReviewLayoutPrefs::default();
+    };
+    load_review_layout_prefs_at(&path).unwrap_or_default()
+}
+
+/// Loads remembered review layout preferences from `path`.
+pub fn load_review_layout_prefs_at(path: &Path) -> Result<ReviewLayoutPrefs, ReviewError> {
+    let mut layout = read_prefs_file(path)?.layout;
+    layout.navigator_width = layout.navigator_width.clamp(20, 60);
+    Ok(layout)
+}
+
+/// Saves remembered review layout preferences at [`default_prefs_path`].
+pub fn save_review_layout_prefs(layout: &ReviewLayoutPrefs) -> Result<(), ReviewError> {
+    let Some(path) = default_prefs_path() else {
+        return Ok(());
+    };
+    save_review_layout_prefs_at(&path, layout)
+}
+
+/// Saves remembered review layout preferences at `path`.
+pub fn save_review_layout_prefs_at(
+    path: &Path,
+    layout: &ReviewLayoutPrefs,
+) -> Result<(), ReviewError> {
+    let mut normalized = layout.clone();
+    normalized.navigator_width = normalized.navigator_width.clamp(20, 60);
+    with_prefs_lock(path, |locked_path| {
+        let mut store = read_prefs_file(locked_path)?;
+        if store.layout != normalized {
+            store.layout = normalized;
+            write_private_atomic(locked_path, &store)?;
+        }
+        Ok(())
     })
 }
 

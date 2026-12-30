@@ -705,3 +705,36 @@ fn decode_penguins_args_rejects_non_utf8_with_escape_hint() {
         assert!(err.contains("penguins t3"), "got: {err}");
     }
 }
+
+#[test]
+fn parse_review_args_accepts_scope_and_fallback_turn() {
+    let args: Vec<String> = [
+        "__review",
+        "--socket",
+        "/tmp/hub.sock",
+        "--pane-id",
+        "review-1",
+        "--env",
+        "local",
+        "--thread",
+        "ta",
+        "--scope",
+        "auto",
+        "--fallback-turn",
+        "run-42",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(
+        parse_args(&args),
+        Ok(CliAction::Review {
+            socket: PathBuf::from("/tmp/hub.sock"),
+            pane_id: "review-1".into(),
+            env_id: "local".into(),
+            thread_id: Some("ta".into()),
+            scope: Some("auto".into()),
+            fallback_turn_id: Some("run-42".into()),
+        })
+    );
+}

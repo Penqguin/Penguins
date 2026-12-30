@@ -19,6 +19,10 @@ pub mod hash;
 pub mod snapshot;
 pub mod types;
 
+pub use baseline::prefs::{
+    ReviewLayoutPrefs, load_review_layout_prefs, load_review_layout_prefs_at,
+    save_review_layout_prefs, save_review_layout_prefs_at,
+};
 pub use checkout::{evaluate_turn_attributions, resolve_thread_checkout};
 pub use snapshot::{capture_review_snapshot, capture_review_snapshot_with_hook};
 pub use types::*;

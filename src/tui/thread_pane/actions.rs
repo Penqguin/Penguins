@@ -19,6 +19,7 @@ pub(in crate::tui) mod local_cli_jobs;
 pub(super) mod parity;
 pub(super) mod parity_desktop;
 mod parity_parse;
+mod review;
 mod slash_selection;
 mod usage_ops;
 
@@ -256,6 +257,7 @@ impl ThreadPane {
                     self.open_tree_with_filter(&argument, client)?;
                 }
             }
+            Command::Review => self.handle_review_command(&argument, client)?,
             Command::Requests => self.reopen_pending_request(),
             Command::Refresh => {
                 self.local_cli_jobs.invalidate_capabilities(&self.env_id);
@@ -650,6 +652,7 @@ impl ThreadPane {
                 Ok(())
             }
             PaletteAction::OpenActivitySplit => self.open_activity_split(client),
+            PaletteAction::OpenReview => self.open_review_entrypoint(None, None, client),
             PaletteAction::RenameThread => {
                 if let Some(snap) = &self.snapshot {
                     self.modal = Some(Modal::RenameThread(RenameThreadModal::new(

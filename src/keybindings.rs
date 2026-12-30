@@ -6,6 +6,7 @@
 //! - `new_side_chat`: `Alt+N` (`/side new`)
 //! - `threads`: `Ctrl+F` (`/threads`)
 //! - `tree`: `Ctrl+T` (`/tree`)
+//! - `review`: `Ctrl+R` (`/review`)
 //! - `focus_left`: `Alt+Left`
 //! - `focus_right`: `Alt+Right`
 
@@ -21,6 +22,7 @@ pub struct ShortcutsConfig {
     pub new_side_chat: String,
     pub threads: String,
     pub tree: String,
+    pub review: String,
     pub focus_left: String,
     pub focus_right: String,
 }
@@ -33,6 +35,7 @@ impl Default for ShortcutsConfig {
             new_side_chat: "Alt+N".to_owned(),
             threads: "Ctrl+F".to_owned(),
             tree: "Ctrl+T".to_owned(),
+            review: "Ctrl+R".to_owned(),
             focus_left: "Alt+Left".to_owned(),
             focus_right: "Alt+Right".to_owned(),
         }
@@ -148,6 +151,7 @@ pub enum ShortcutAction {
     NewSideChat,
     OpenThreads,
     OpenTree,
+    OpenReview,
     FocusLeft,
     FocusRight,
 }
@@ -160,6 +164,7 @@ pub struct CompiledShortcuts {
     pub new_side_chat: KeyChord,
     pub threads: KeyChord,
     pub tree: KeyChord,
+    pub review: KeyChord,
     pub focus_left: KeyChord,
     pub focus_right: KeyChord,
     pub labels: ShortcutsConfig,
@@ -190,6 +195,7 @@ impl CompiledShortcuts {
             compile(&config.new_side_chat, &defaults.new_side_chat);
         let (threads, threads_label) = compile(&config.threads, &defaults.threads);
         let (tree, tree_label) = compile(&config.tree, &defaults.tree);
+        let (review, review_label) = compile(&config.review, &defaults.review);
         let (focus_left, focus_left_label) = compile(&config.focus_left, &defaults.focus_left);
         let (focus_right, focus_right_label) = compile(&config.focus_right, &defaults.focus_right);
         Self {
@@ -198,6 +204,7 @@ impl CompiledShortcuts {
             new_side_chat,
             threads,
             tree,
+            review,
             focus_left,
             focus_right,
             labels: ShortcutsConfig {
@@ -206,6 +213,7 @@ impl CompiledShortcuts {
                 new_side_chat: new_side_chat_label,
                 threads: threads_label,
                 tree: tree_label,
+                review: review_label,
                 focus_left: focus_left_label,
                 focus_right: focus_right_label,
             },
@@ -221,6 +229,7 @@ impl CompiledShortcuts {
             (&self.new_side_chat, ShortcutAction::NewSideChat),
             (&self.threads, ShortcutAction::OpenThreads),
             (&self.tree, ShortcutAction::OpenTree),
+            (&self.review, ShortcutAction::OpenReview),
             (&self.focus_left, ShortcutAction::FocusLeft),
             (&self.focus_right, ShortcutAction::FocusRight),
         ];

@@ -21,7 +21,9 @@ use penguins::terminal_text;
 use penguins::tmux::layout::{LaunchTarget, RegisteredProject, TmuxLayout, resolve_launch_target};
 use penguins::tmux::shell::posix_quote;
 use penguins::tmux::{RealTmux, TmuxRunner};
-use penguins::tui::{run_sidebar_loop, run_standalone, run_thread_pane_loop_scoped};
+use penguins::tui::{
+    run_review_pane_loop, run_sidebar_loop, run_standalone, run_thread_pane_loop_scoped,
+};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -57,6 +59,14 @@ enum CliAction {
         project_id: Option<String>,
         scope: Option<String>,
     },
+    Review {
+        socket: PathBuf,
+        pane_id: String,
+        env_id: String,
+        thread_id: Option<String>,
+        scope: Option<String>,
+        fallback_turn_id: Option<String>,
+    },
 }
 
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
@@ -66,6 +76,7 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         Some("__hub") => return parse_hub_args(&args[1..]),
         Some("__sidebar") => return parse_sidebar_args(&args[1..]),
         Some("__thread") => return parse_thread_args(&args[1..]),
+        Some("__review") => return parse_review_args(&args[1..]),
         _ => {}
     }
 
@@ -250,6 +261,90 @@ fn parse_thread_args(args: &[String]) -> Result<CliAction, String> {
         project_id,
         scope,
     })
+}
+
+fn parse_review_args(args: &[String]) -> Result<CliAction, String> {
+    let mut socket = None;
+    let mut pane_id = "review".to_owned();
+    let mut env_id = "local".to_owned();
+    let mut thread_id = None;
+    let mut scope = None;
+    let mut fallback_turn_id = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--socket" => {
+                socket = Some(PathBuf::from(
+                    args.get(idx + 1)
+                        .ok_or_else(|| "Missing value after --socket.".to_owned())?,
+                ));
+                idx += 2;
+            }
+            "--pane-id" => {
+                pane_id = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "Missing value after --pane-id.".to_owned())?
+                    .clone();
+                idx += 2;
+            }
+            "--env" => {
+                env_id = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "Missing value after --env.".to_owned())?
+                    .clone();
+                idx += 2;
+            }
+            "--thread" => {
+                thread_id = Some(
+                    args.get(idx + 1)
+                        .ok_or_else(|| "Missing value after --thread.".to_owned())?
+                        .clone(),
+                );
+                idx += 2;
+            }
+            "--scope" => {
+                scope = Some(
+                    args.get(idx + 1)
+                        .ok_or_else(|| "Missing value after --scope.".to_owned())?
+                        .clone(),
+                );
+                idx += 2;
+            }
+            "--fallback-turn" => {
+                fallback_turn_id = Some(
+                    args.get(idx + 1)
+                        .ok_or_else(|| "Missing value after --fallback-turn.".to_owned())?
+                        .clone(),
+                );
+                idx += 2;
+            }
+            other => return Err(format!("Unknown __review argument `{other}`.")),
+        }
+    }
+    let socket = socket.ok_or_else(|| "__review requires --socket <path>.".to_owned())?;
+    Ok(CliAction::Review {
+        socket,
+        pane_id,
+        env_id,
+        thread_id,
+        scope,
+        fallback_turn_id,
+    })
+}
+
+fn parse_review_scope_flag(raw: Option<&str>) -> Option<penguins::review::ReviewScope> {
+    let raw = raw?.trim();
+    match raw {
+        "auto" => Some(penguins::review::ReviewScope::Auto),
+        "uncommitted" => Some(penguins::review::ReviewScope::Uncommitted),
+        "since-review" => Some(penguins::review::ReviewScope::SinceReview),
+        "branch" => Some(penguins::review::ReviewScope::Branch { base_ref: None }),
+        other => other
+            .strip_prefix("branch:")
+            .map(|base| penguins::review::ReviewScope::Branch {
+                base_ref: Some(base.to_owned()),
+            }),
+    }
 }
 
 fn format_help() -> String {
@@ -643,6 +738,27 @@ fn run() -> Result<ExitCode, String> {
                 thread_id,
                 project_id,
                 scope,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CliAction::Review {
+            socket,
+            pane_id,
+            env_id,
+            thread_id,
+            scope,
+            fallback_turn_id,
+        } => {
+            let config = Config::load_default();
+            let client = UnixSocketHubClient::connect(&socket)?;
+            run_review_pane_loop(
+                Box::new(client),
+                config,
+                pane_id,
+                env_id,
+                thread_id,
+                parse_review_scope_flag(scope.as_deref()),
+                fallback_turn_id,
             )?;
             Ok(ExitCode::SUCCESS)
         }

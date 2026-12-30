@@ -26,6 +26,7 @@ pub enum Command {
     Skills,
     Model,
     Activity,
+    Review,
     Refresh,
     Requests,
     Stop,
@@ -185,6 +186,13 @@ const DEFINITIONS: &[Definition] = &[
         help: "Open activity split, or filter cross-project activity in /tree",
     },
     Definition {
+        command: Command::Review,
+        name: "/review",
+        aliases: &[],
+        argument: ArgSpec::Optional("[auto|branch <ref>|uncommitted|since-review]"),
+        help: "Inspect code changes for the focused thread",
+    },
+    Definition {
         command: Command::Requests,
         name: "/requests",
         aliases: &[],
@@ -342,7 +350,7 @@ pub fn help_entries() -> Vec<(String, &'static str)> {
 
 pub fn help() -> String {
     let mut help = String::from(
-        "Enter sends · Shift/Alt+Enter newline · Ctrl+S sidebar · Ctrl+G side · Alt+N new side · Ctrl+F threads · Ctrl+T tree · Alt+←/→ chat areas · Ctrl+D exit",
+        "Enter sends · Shift/Alt+Enter newline · Ctrl+S sidebar · Ctrl+G side · Alt+N new side · Ctrl+F threads · Ctrl+T tree · Ctrl+R review · Alt+←/→ chat areas · Ctrl+D exit",
     );
     for entry in DEFINITIONS {
         help.push_str(&format!("\n{:<18} {}", entry.usage(), entry.help));

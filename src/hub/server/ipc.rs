@@ -186,7 +186,7 @@ pub(super) fn release_unwatched_threads(core: &mut Core, candidates: Vec<(String
                     || (side_env_id.as_deref().unwrap_or(e.as_str()) == env_id
                         && side_thread_id.as_deref() == Some(tid.as_str()))
             }
-            SubscriberRole::Sidebar => false,
+            SubscriberRole::Sidebar | SubscriberRole::ReviewPane { .. } => false,
         });
         if !still_watched && let Some(env) = core.environments.get_mut(&env_id) {
             let _ = env.unsubscribe_thread(&tid);
@@ -289,6 +289,16 @@ pub(super) fn send_to_targets(core: &mut Core, items: &[(OutboundTarget, HubEven
                         || (sub_senv.as_deref().unwrap_or(sub_env.as_str()) == env_id
                             && sub_sid.as_deref() == Some(thread_id.as_str()))
                 }
+                (
+                    OutboundTarget::ReviewPanesInWindow { window_id },
+                    SubscriberRole::ReviewPane {
+                        window_id: sub_win, ..
+                    },
+                ) => match (window_id, sub_win) {
+                    (Some(target), Some(sub)) => target == sub,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                },
                 _ => false,
             };
             if matches {

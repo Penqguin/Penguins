@@ -16,6 +16,8 @@ use super::TmuxRunner;
 use crate::protocol::SidebarToggleMode;
 use std::path::{Path, PathBuf};
 
+mod review;
+
 /// Live tmux pane metadata queried for ADR-0009 layout preservation and sidebar recovery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowPaneInfo {
@@ -98,7 +100,7 @@ impl<R: TmuxRunner> TmuxLayout<R> {
     /// On tmux 3.7c, bare `=<session>` can fall back to prefix resolution when tmux expects
     /// a window or pane target; appending `:` anchors lookup strictly to this session's active
     /// window/pane.
-    fn exact_session_window(&self) -> String {
+    pub(super) fn exact_session_window(&self) -> String {
         format!("={}:", self.session)
     }
 
@@ -453,7 +455,7 @@ impl<R: TmuxRunner> TmuxLayout<R> {
             .or_else(|| {
                 self.list_window_panes(Some(&target))
                     .into_iter()
-                    .find(|p| p.role != "sidebar")
+                    .find(|p| p.role != "sidebar" && p.role != "review")
                     .map(|p| p.tmux_pane_id)
             })
             .unwrap_or_else(|| target.clone());
@@ -933,11 +935,11 @@ impl<R: TmuxRunner> TmuxLayout<R> {
             .run(&["resize-pane", "-t", trimmed, "-x", &width]);
     }
 
-    fn checked(&self, args: &[&str]) -> Result<(), String> {
+    pub(super) fn checked(&self, args: &[&str]) -> Result<(), String> {
         self.checked_output(args).map(|_| ())
     }
 
-    fn checked_output(&self, args: &[&str]) -> Result<String, String> {
+    pub(super) fn checked_output(&self, args: &[&str]) -> Result<String, String> {
         let output = self.runner.run(args)?;
         if output.success {
             Ok(output.stdout)

@@ -130,6 +130,22 @@ impl ThreadPane {
                     self.left_sidebar_overlay = None;
                     return self.open_tree(client);
                 }
+                ShortcutAction::OpenReview => {
+                    if let Some(SidebarRow::Thread { env_id, meta, .. }) =
+                        overlay.selected_row().cloned()
+                    {
+                        self.left_sidebar_overlay = None;
+                        return self.open_review_for_thread(
+                            env_id,
+                            meta.thread_id,
+                            None,
+                            None,
+                            client,
+                        );
+                    }
+                    self.left_sidebar_overlay = None;
+                    return self.open_review_entrypoint(None, None, client);
+                }
                 ShortcutAction::OpenThreads => {
                     self.left_sidebar_overlay = None;
                     return self.open_thread_picker(client);
@@ -166,6 +182,14 @@ impl ThreadPane {
             && let Some(row @ SidebarRow::Thread { .. }) = overlay.selected_row().cloned()
         {
             return self.open_overlay_thread_row(row, client);
+        }
+        if key.code == KeyCode::Char('d')
+            && !has_mod
+            && !overlay.filter_active
+            && let Some(SidebarRow::Thread { env_id, meta, .. }) = overlay.selected_row().cloned()
+        {
+            self.left_sidebar_overlay = None;
+            return self.open_review_for_thread(env_id, meta.thread_id, None, None, client);
         }
         if key.code == KeyCode::Char('n') && !has_mod && !overlay.filter_active {
             let (env_id, pid) = if let Some((e, p)) = overlay.selected_env_and_project() {

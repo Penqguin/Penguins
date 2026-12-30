@@ -67,6 +67,7 @@ pub enum PaletteAction {
     ShowUsage,
     OpenShell,
     OpenActivitySplit,
+    OpenReview,
     RenameThread,
     ArchiveDeleteThread,
     CopyLastReply,

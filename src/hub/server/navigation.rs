@@ -49,12 +49,17 @@ pub(super) fn bind_client_window(
     window_id: Option<String>,
     tmux_pane_id: Option<String>,
 ) {
+    let tmux_pane_id = tmux_pane_id
+        .map(|tp| tp.trim().to_owned())
+        .filter(|tp| !tp.is_empty());
     let resolved_win = match (tmux_pane_id.as_deref(), core.tmux.as_ref()) {
         (Some(tp), Some(runner)) => {
             let layout = TmuxLayout::new(runner, core.session.clone());
-            layout.pane_window_id(tp).or(window_id)
+            layout.pane_window_id(tp)
         }
-        _ => window_id,
+        _ => window_id
+            .map(|w| w.trim().to_owned())
+            .filter(|w| !w.is_empty()),
     };
     core.client_windows.insert(
         client_id,
@@ -374,7 +379,7 @@ pub(super) fn route_startup_welcome(
     }
 }
 
-fn binary_path_quoted() -> String {
+pub(super) fn binary_path_quoted() -> String {
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().into_owned())

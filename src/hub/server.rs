@@ -50,6 +50,13 @@ pub(super) enum SubscriberRole {
         side_env_id: Option<String>,
         side_thread_id: Option<String>,
     },
+    ReviewPane {
+        pane_id: String,
+        window_id: Option<String>,
+        tmux_pane_id: Option<String>,
+        env_id: String,
+        thread_id: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,6 +77,7 @@ pub(super) enum OutboundTarget {
     SinglePane { pane_id: String },
     Client { client_id: u64 },
     ThreadPanes { env_id: String, thread_id: String },
+    ReviewPanesInWindow { window_id: Option<String> },
     AllSubscribers,
 }
 
@@ -88,6 +96,10 @@ pub(super) struct Core {
     pub(super) pane_counter: u64,
     pub(super) last_focused_pane_id: Option<String>,
     pub(super) last_focused_pane_by_window: HashMap<String, String>,
+    pub(super) review_return_pane_by_window: HashMap<String, String>,
+    pub(super) review_command_override: Option<String>,
+    pub(super) review_binary_override: Option<PathBuf>,
+    pub(super) pending_review_launch_turn: HashMap<String, (String, String, String)>,
     pub(super) client_windows: HashMap<u64, ClientWindowBinding>,
     pub(super) inspected_shell_jobs: HashMap<(u64, String, String), Vec<String>>,
     pub(super) local_cli: Arc<LocalCliAdapter>,
@@ -140,6 +152,10 @@ impl HubServer {
                 pane_counter: 0,
                 last_focused_pane_id: None,
                 last_focused_pane_by_window: HashMap::new(),
+                review_return_pane_by_window: HashMap::new(),
+                review_command_override: None,
+                review_binary_override: None,
+                pending_review_launch_turn: HashMap::new(),
                 client_windows: HashMap::new(),
                 inspected_shell_jobs: HashMap::new(),
                 local_cli: Arc::new(LocalCliAdapter::default_from_env()),
@@ -206,6 +222,22 @@ impl HubServer {
     pub fn with_sidebar_command(self, cmd: impl Into<String>) -> Self {
         if let Ok(mut core) = self.core.lock() {
             core.sidebar_command_override = Some(cmd.into());
+        }
+        self
+    }
+
+    /// Overrides the shell command spawned for dedicated Review panes (for tests).
+    pub fn with_review_command(self, cmd: impl Into<String>) -> Self {
+        if let Ok(mut core) = self.core.lock() {
+            core.review_command_override = Some(cmd.into());
+        }
+        self
+    }
+
+    /// Overrides the Penguins executable path used when spawning `__review` panes (for tests).
+    pub fn with_review_binary(self, bin: impl Into<PathBuf>) -> Self {
+        if let Ok(mut core) = self.core.lock() {
+            core.review_binary_override = Some(bin.into());
         }
         self
     }

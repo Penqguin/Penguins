@@ -73,6 +73,21 @@ impl Sidebar {
                 ShortcutAction::OpenTree => {
                     return self.dispatch_action(SidebarAction::OpenTree, client);
                 }
+                ShortcutAction::OpenReview => {
+                    if let Some(SidebarRow::Thread { env_id, meta, .. }) =
+                        self.selected_row().cloned()
+                    {
+                        return self.dispatch_action(
+                            SidebarAction::OpenReview {
+                                env_id,
+                                thread_id: meta.thread_id,
+                            },
+                            client,
+                        );
+                    }
+                    self.set_toast("Select a Thread row to open review");
+                    return Ok(());
+                }
                 ShortcutAction::OpenThreads => {
                     return self.dispatch_action(SidebarAction::OpenThreads, client);
                 }
@@ -224,6 +239,18 @@ impl Sidebar {
                 {
                     self.dispatch_action(
                         SidebarAction::OpenShell {
+                            env_id,
+                            thread_id: meta.thread_id,
+                        },
+                        client,
+                    )?;
+                }
+            }
+            KeyCode::Char('d') if !has_mod => {
+                if let Some(SidebarRow::Thread { env_id, meta, .. }) = self.selected_row().cloned()
+                {
+                    self.dispatch_action(
+                        SidebarAction::OpenReview {
                             env_id,
                             thread_id: meta.thread_id,
                         },

@@ -31,7 +31,10 @@ impl Write for SharedWriter {
 
 impl ThreadPane {
     pub fn handle_paste(&mut self, pasted: &str) {
-        if self.tree_modal.is_some() || self.modal.is_some() || self.left_sidebar_overlay.is_some()
+        if self.review.is_open()
+            || self.tree_modal.is_some()
+            || self.modal.is_some()
+            || self.left_sidebar_overlay.is_some()
         {
             return;
         }
@@ -47,6 +50,16 @@ impl ThreadPane {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, client: &mut dyn HubClient) -> Result<(), String> {
+        if self.review.is_open() {
+            if matches!(
+                self.review.handle_key(key, client),
+                crate::tui::review::ReviewAction::Return { .. }
+            ) {
+                self.review.open = false;
+            }
+            return Ok(());
+        }
+
         // 0. Full-screen `/tree` overlay intercepts keys first.
         if self.tree_modal.is_some() {
             return self.handle_tree_key(key, client);
@@ -109,6 +122,9 @@ impl ThreadPane {
                 }
                 ShortcutAction::OpenTree => {
                     return self.open_tree(client);
+                }
+                ShortcutAction::OpenReview => {
+                    return self.open_review_entrypoint(None, None, client);
                 }
                 ShortcutAction::FocusLeft => {
                     if self.side_chat.open
@@ -377,6 +393,23 @@ impl ThreadPane {
             }
             KeyCode::Char('y') => self.copy_focused_or_last(false),
             KeyCode::Char('Y') => self.copy_focused_or_last(true),
+            KeyCode::Char('r') | KeyCode::Char('R') if !ctrl => {
+                let run_id = self
+                    .focused_item_idx
+                    .and_then(|idx| self.rendered_items_cache.get(idx))
+                    .and_then(|item| item.completed_run_id.clone())
+                    .or_else(|| {
+                        self.rendered_items_cache
+                            .iter()
+                            .rev()
+                            .find_map(|item| item.completed_run_id.clone())
+                    });
+                if let Some(run_id) = run_id {
+                    self.open_review_for_completed_turn(run_id, client)?;
+                } else {
+                    self.set_toast("No completed Turn to review");
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -388,6 +421,15 @@ impl ThreadPane {
         client: &mut dyn HubClient,
     ) -> Result<(), String> {
         if !self.mouse_enabled {
+            return Ok(());
+        }
+        if self.review.is_open() {
+            if matches!(
+                self.review.handle_mouse(mouse, client),
+                crate::tui::review::ReviewAction::Return { .. }
+            ) {
+                self.review.open = false;
+            }
             return Ok(());
         }
         // Block mouse bleed through full-screen `/tree` overlay.
@@ -539,6 +581,15 @@ impl ThreadPane {
                 }
                 if rect_contains(self.transcript_area, col, row) {
                     self.focus = PaneFocus::Transcript;
+                    if let Some((_, run_id)) = self
+                        .review_turn_hitboxes
+                        .iter()
+                        .find(|(rect, _)| rect_contains(*rect, col, row))
+                        .cloned()
+                    {
+                        self.open_review_for_completed_turn(run_id, client)?;
+                        return Ok(());
+                    }
                     for hitbox in &self.item_hitboxes {
                         if row >= hitbox.y_start && row < hitbox.y_end {
                             self.focused_item_idx = Some(hitbox.item_idx);

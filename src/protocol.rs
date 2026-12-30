@@ -576,6 +576,10 @@ pub enum SidebarAction {
         env_id: String,
         thread_id: String,
     },
+    OpenReview {
+        env_id: String,
+        thread_id: String,
+    },
     RenameThread {
         env_id: String,
         thread_id: String,
@@ -782,6 +786,33 @@ pub enum HubRequest {
         #[serde(default)]
         request: crate::review::ReviewSnapshotRequest,
     },
+    /// Subscribes a dedicated tmux review pane for follow-selection and target updates.
+    SubscribeReview {
+        pane_id: String,
+        env_id: String,
+        thread_id: Option<String>,
+    },
+    /// Opens or focuses the dedicated review pane beside the conversation in tmux mode.
+    OpenReview {
+        window_id: Option<String>,
+        env_id: String,
+        thread_id: String,
+        #[serde(default)]
+        scope: Option<crate::review::ReviewScope>,
+        #[serde(default)]
+        fallback_turn_id: Option<String>,
+    },
+    /// Toggles tmux zoom fullscreen on the active review pane while preserving neighboring panes.
+    ToggleReviewFullscreen {
+        window_id: Option<String>,
+        tmux_pane_id: Option<String>,
+    },
+    /// Returns from review (unzooming if needed and restoring focus, optionally closing the pane).
+    ReturnFromReview {
+        window_id: Option<String>,
+        tmux_pane_id: Option<String>,
+        close_pane: bool,
+    },
     Shutdown,
 }
 
@@ -838,6 +869,9 @@ pub enum HubResponse {
     Capabilities(EnvironmentCapabilities),
     ThreadCheckout(crate::review::ResolvedThreadCheckout),
     ReviewSnapshot(Box<crate::review::ReviewSnapshot>),
+    ReviewFullscreen {
+        zoomed: bool,
+    },
     Error(String),
 }
 
@@ -862,6 +896,18 @@ pub enum HubEvent {
     OpenThreadsOverlay,
     ToggleSideChat,
     NewSideChat,
+    OpenReviewTarget {
+        env_id: String,
+        thread_id: String,
+        #[serde(default)]
+        scope: Option<crate::review::ReviewScope>,
+        #[serde(default)]
+        fallback_turn_id: Option<String>,
+    },
+    FollowReviewTarget {
+        env_id: String,
+        thread_id: String,
+    },
     Notice(String),
     Error(String),
     LocalCliJobUpdated(LocalCliJobUpdate),

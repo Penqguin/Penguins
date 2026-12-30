@@ -390,6 +390,11 @@ impl CommandPaletteModal {
                 "Open Activity split pane",
                 "Ctrl+O",
             ),
+            entry(
+                PaletteAction::OpenReview,
+                "Inspect Thread code review (/review)",
+                &shortcuts.review,
+            ),
             entry(PaletteAction::RenameThread, "Rename focused thread", "r"),
             entry(
                 PaletteAction::ArchiveDeleteThread,
@@ -603,8 +608,8 @@ impl HelpModal {
             Line::raw("  Alt+↑ or click transcript to focus · j/k move · Enter/o expand"),
             Line::raw("  y copy focused message / code block / last assistant reply"),
             Line::raw(format!(
-                "  Ctrl+O activity split · {} threads · {} tree · Esc defer/interrupt",
-                s.threads, s.tree
+                "  Ctrl+O activity split · {} review · {} threads · {} tree · Esc defer/interrupt",
+                s.review, s.threads, s.tree
             )),
             Line::raw(format!(
                 "  {} sidebar · {} side chat · {} new side chat · {}/{} focus area",

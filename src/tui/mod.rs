@@ -8,6 +8,7 @@
 pub mod composer;
 mod mascot;
 pub mod modals;
+pub mod review;
 pub mod side_chat;
 pub mod sidebar;
 pub mod standalone;
@@ -17,6 +18,7 @@ pub mod tree;
 
 pub use composer::{ComposerAction, ComposerFocus, ComposerState, NewThreadOptions};
 pub use modals::{Modal, ModalOutcome, ModalResult, PaletteAction, PendingRequestCard};
+pub use review::{ReviewPane, ReviewRenderMode, ReviewWorkspace, run_review_pane_loop};
 pub use side_chat::{SideChatBadge, SideChatState};
 pub use sidebar::{Sidebar, SidebarRow, run_sidebar_loop};
 pub use standalone::{StandaloneHubClient, run_standalone};
