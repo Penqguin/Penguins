@@ -1,11 +1,11 @@
 #!/bin/sh
-# Install Penguins v0.1.0 on macOS.
+# Install Penguins on macOS.
 
 install_penguins() (
     set -eu
 
     if [ "$(uname -s)" != Darwin ]; then
-        printf '%s\n' 'Penguins v0.1.0 is available for macOS.' >&2
+        printf '%s\n' 'Penguins is available for macOS.' >&2
         exit 1
     fi
     case "$(uname -m)" in
@@ -21,7 +21,14 @@ install_penguins() (
     esac
 
     archive=penguins-$target.tar.gz
-    base=https://github.com/Penqguin/Penguins/releases/download/v0.1.0
+    releases=https://github.com/Penqguin/Penguins/releases
+    latest=$(curl -fsSL --proto '=https' --proto-redir '=https' -o /dev/null \
+        -w '%{url_effective}' "$releases/latest?installer=$(date +%s)")
+    case "$latest" in
+        "$releases"/tag/v*) tag=${latest##*/} ;;
+        *) printf '%s\n' 'Could not find the latest release.' >&2; exit 1 ;;
+    esac
+    base=$releases/download/$tag
     temp=$(mktemp -d "${TMPDIR:-/tmp}/penguins-install.XXXXXXXX")
     staged=
     trap 'rm -rf -- "$temp"; if [ -n "$staged" ]; then rm -f -- "$staged"; fi' EXIT
@@ -44,6 +51,10 @@ install_penguins() (
     fi
     staged=$(mktemp "$destination/.penguins.XXXXXXXX")
     install -m 755 "$temp/penguins" "$staged"
+    if [ "$("$staged" --version)" != "penguins ${tag#v}" ]; then
+        printf '%s\n' 'Staged binary version does not match the release.' >&2
+        exit 1
+    fi
     mv -f "$staged" "$destination/penguins"
     staged=
 
