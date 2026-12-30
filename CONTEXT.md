@@ -90,6 +90,42 @@ An unsent message in the Composer, kept separately for each Environment and Thre
 **Turn**  
 One run of the agent in a T3 Code thread. It can continue while Penguins is closed.
 
+**Thread review**
+An inspection of code changes in the context of a Thread. The Thread is the destination for feedback, but it may share its worktree with other Threads.
+
+**Shared worktree changes**
+Changes visible in a worktree used by multiple Threads. Their presence alone does not establish which Thread, Turn or person made them.
+
+**Review snapshot**
+The fixed version of the changes being inspected in a Thread review.
+
+**Reviewed snapshot**
+The exact Review snapshot the user finished inspecting through Request changes or Mark reviewed. A full review can establish the Thread-wide baseline even when its comparison automatically falls back to uncommitted changes.
+
+**Originating Thread**
+The Thread a review was opened for and the sole destination for its feedback, even when another Thread has focus.
+
+**Thread-wide baseline**
+The Reviewed snapshot used to identify changes since the last full review of a Thread. Reviewing a narrower scope can carry file progress forward without moving this baseline.
+
+**Send feedback**
+Send comments to the Thread while keeping the review open and its baseline unchanged.
+
+**Request changes**
+Finish the review with a request for the agent to revise the work.
+
+**Mark reviewed**
+Finish the review without requesting revisions.
+
+**Viewed file**
+A file marked as inspected for a particular version of its contents.
+
+**Stale comment**
+A pending review comment whose target can no longer be identified reliably in the current code.
+
+**Unified inbox**
+A single list of work awaiting attention across Threads, including code reviews, approvals, questions and failures.
+
 **Pending request**  
 A request within a turn for the user to make an approval decision or answer a question.
 

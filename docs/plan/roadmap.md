@@ -1,5 +1,15 @@
 # Penguins execution roadmap
 
+## Current priorities
+
+Penguins is a terminal command center for managing concurrent agents.
+
+1. **Stabilize and release.** Finish Project registration, fix regressions and validate the release candidate. Keep new features out of this release.
+2. **[Thread review](thread-review.md).** Ship the local unified review experience after Phase 4. Side-by-side rendering and optional polish ship independently.
+3. **Unified inbox.** After Thread review, bring reviews, approvals, questions and failures together across Threads.
+
+## Existing execution plan
+
 These are proposed work packages. Check a box only with evidence from the candidate revision. Record the commit, T3 version, platform, test output and any manual observations in the release notes. Run Cargo formatting checks, Clippy across all targets and the full test suite for each candidate.
 
 Two rounds of design review with a second Astra agent established the sequence below. CI can start during stabilization. Publishing waits for Phase 1. Linux and remote support have independent gates. Monitoring can start on local data after Phase 3.
