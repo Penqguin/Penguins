@@ -764,7 +764,9 @@ fn collect_pipe(
 }
 
 fn kill_process_group(pid: u32) {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    super::super::runner::kill_process_group(pid);
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let pgid = format!("-{pid}");
         let _ = Command::new("/bin/kill")

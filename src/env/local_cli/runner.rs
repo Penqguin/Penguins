@@ -495,6 +495,8 @@ fn binary_identity(path: &Path) -> String {
 }
 
 mod process;
+#[cfg(target_os = "linux")]
+pub(super) use process::kill_process_group;
 #[cfg(windows)]
 pub(super) use process::pipe_available;
 pub(super) use process::run_bounded;

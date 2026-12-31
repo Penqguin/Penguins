@@ -605,7 +605,7 @@ fn post_spawn_io_error(reason: String, is_mutating: bool) -> LocalCliError {
     }
 }
 
-fn kill_process_group(pid: u32) {
+pub(in crate::env::local_cli) fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     unix_io::kill_pg(pid);
     #[cfg(not(unix))]
