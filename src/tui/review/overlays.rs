@@ -4,8 +4,8 @@ use super::diff_view::format_anchor_tag;
 use crate::one_line;
 use crate::protocol::BranchInfo;
 use crate::review::{
-    ActiveComparison, CommentAnchor, FileVersionDigest, ReviewScope, SkippedBaseline,
-    TurnAttributionState, TurnAttributionSummary,
+    ActiveComparison, CommentAnchor, FileVersionDigest, ReviewComment, ReviewScope,
+    SkippedBaseline, TurnAttributionState, TurnAttributionSummary,
 };
 use crate::theme::{Theme, truncate_to_width};
 use crate::tui::modals::centered_rect;
@@ -242,23 +242,32 @@ impl BaselineSelectorState {
 pub enum CommentEditorOutcome {
     Continue,
     Cancel,
-    Save {
-        existing_id: Option<String>,
-        path: String,
-        anchor: CommentAnchor,
-        target_digest: Option<FileVersionDigest>,
-        excerpt: String,
-        body: String,
+    Save(ReviewCommentDraft),
+    Delete {
+        id: String,
+        original_comment: Option<ReviewComment>,
     },
-    Delete(String),
 }
 
-pub struct ReviewCommentEditor {
+pub struct ReviewCommentDraft {
     pub existing_id: Option<String>,
+    pub original_comment: Option<ReviewComment>,
     pub path: String,
     pub anchor: CommentAnchor,
     pub target_digest: Option<FileVersionDigest>,
     pub excerpt: String,
+    pub body: String,
+}
+
+pub struct ReviewCommentEditor {
+    pub existing_id: Option<String>,
+    pub original_comment: Option<ReviewComment>,
+    pub path: String,
+    pub anchor: CommentAnchor,
+    pub target_digest: Option<FileVersionDigest>,
+    pub excerpt: String,
+    pub stale: bool,
+    pub stale_reason: Option<String>,
     pub input: TextArea<'static>,
     pub error: Option<String>,
 }
@@ -281,13 +290,27 @@ impl ReviewCommentEditor {
         }
         Self {
             existing_id,
+            original_comment: None,
             path,
             anchor,
             target_digest,
             excerpt,
+            stale: false,
+            stale_reason: None,
             input,
             error: None,
         }
+    }
+
+    pub fn with_stale(mut self, stale: bool, reason: Option<String>) -> Self {
+        self.stale = stale;
+        self.stale_reason = reason;
+        self
+    }
+
+    pub fn with_original_comment(mut self, original: Option<ReviewComment>) -> Self {
+        self.original_comment = original;
+        self
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> CommentEditorOutcome {
@@ -299,7 +322,10 @@ impl ReviewCommentEditor {
             KeyCode::Char('c') if ctrl => CommentEditorOutcome::Cancel,
             KeyCode::Char('d') if ctrl => {
                 if let Some(id) = &self.existing_id {
-                    CommentEditorOutcome::Delete(id.clone())
+                    CommentEditorOutcome::Delete {
+                        id: id.clone(),
+                        original_comment: self.original_comment.clone(),
+                    }
                 } else {
                     CommentEditorOutcome::Cancel
                 }
@@ -320,14 +346,15 @@ impl ReviewCommentEditor {
                     self.error = Some("Comment cannot be empty (Esc to cancel).".into());
                     CommentEditorOutcome::Continue
                 } else {
-                    CommentEditorOutcome::Save {
+                    CommentEditorOutcome::Save(ReviewCommentDraft {
                         existing_id: self.existing_id.clone(),
+                        original_comment: self.original_comment.clone(),
                         path: self.path.clone(),
                         anchor: self.anchor.clone(),
                         target_digest: self.target_digest.clone(),
                         excerpt: self.excerpt.clone(),
                         body,
-                    }
+                    })
                 }
             }
             _ => {
@@ -339,11 +366,12 @@ impl ReviewCommentEditor {
     }
 
     pub fn render(&self, area: Rect, frame: &mut Frame<'_>, theme: Theme) {
-        let popup = centered_rect(area, 74, 15);
+        let popup = centered_rect(area, 74, 16);
         frame.render_widget(Clear, popup);
         let tag = format_anchor_tag(&self.anchor);
+        let stale_suffix = if self.stale { " [STALE]" } else { "" };
         let title = if self.existing_id.is_some() {
-            format!(" Edit Comment ({tag}) ")
+            format!(" Edit Comment ({tag}{stale_suffix}) ")
         } else {
             format!(" Add Comment ({tag}) ")
         };
@@ -351,17 +379,30 @@ impl ReviewCommentEditor {
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .padding(Padding::horizontal(1))
-            .border_style(theme.accent())
-            .title(Span::styled(title, theme.accent_bold()));
+            .border_style(if self.stale {
+                theme.warning()
+            } else {
+                theme.accent()
+            })
+            .title(Span::styled(
+                title,
+                if self.stale {
+                    theme.warning_bold()
+                } else {
+                    theme.accent_bold()
+                },
+            ));
         let inner = block.inner(popup);
         frame.render_widget(block, popup);
         if inner.height < 5 || inner.width < 16 {
             return;
         }
         let w = inner.width as usize;
+        let stale_h = u16::from(self.stale);
         let excerpt_h = if self.excerpt.trim().is_empty() { 0 } else { 2 };
-        let [target_area, excerpt_area, input_area, hint_area] = Layout::vertical([
+        let [target_area, stale_area, excerpt_area, input_area, hint_area] = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(stale_h),
             Constraint::Length(excerpt_h),
             Constraint::Min(3),
             Constraint::Length(1),
@@ -376,6 +417,18 @@ impl ReviewCommentEditor {
             .style(theme.bold()),
             target_area,
         );
+        if stale_h > 0 {
+            let reason = self
+                .stale_reason
+                .as_deref()
+                .map(one_line)
+                .unwrap_or_else(|| "Target changed since comment was written.".into());
+            frame.render_widget(
+                Paragraph::new(truncate_to_width(&format!("Stale: {reason}"), w))
+                    .style(theme.warning()),
+                stale_area,
+            );
+        }
         if excerpt_h > 0 {
             let preview_lines: Vec<Line<'static>> = self
                 .excerpt
@@ -438,6 +491,9 @@ pub fn render_review_help(area: Rect, frame: &mut Frame<'_>, theme: Theme) {
         Line::raw("  b                      Baseline & scope selector"),
         Line::raw("  P                      Pin / unpin originating Thread"),
         Line::raw("  f / r                  Toggle fullscreen (tmux) / refresh snapshot"),
+        Line::raw(
+            "  X                      Clean up bounded history (preserves unfinished & comments)",
+        ),
         Line::raw("  /  (> / < next/prev)   Search diff paths and lines"),
         Line::raw("  ? / Esc / q            Help / return to previous context / close pane"),
     ];

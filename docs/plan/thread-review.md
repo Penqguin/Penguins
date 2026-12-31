@@ -4,7 +4,7 @@ Help users inspect concurrent agents’ work and send targeted feedback without 
 
 ## Delivery and verification
 
-Use Hydrogen agents for implementation with separate Astra review of each integrated phase. Give each agent ownership of distinct modules and tests. Agree on snapshot and identity types before parallelizing UI and storage. Resolve review findings and rerun affected tests before moving on. Phase numbers below are local to this plan.
+Use Helium agents for the remaining Phase 3 fixes and Phase 4 implementation, with separate Astra review of each integrated phase. Give each agent ownership of distinct modules and tests. Agree on snapshot and identity types before parallelizing UI and storage. Resolve review findings and rerun affected tests before moving on. Phase numbers below are local to this plan.
 
 ## Phase 1 — Capture and compare local snapshots
 

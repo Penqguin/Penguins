@@ -536,7 +536,8 @@ fn review_entrypoints_and_discoverability_and_remote_refusal() {
 fn review_navigation_collapse_viewed_comments_search_narrow_resize_and_real_hub() {
     let repo = TempDirGuard::new("nav");
     init_repo(repo.path());
-    let prefs_file = repo.path().with_extension("prefs.json");
+    let prefs_dir = TempDirGuard::new("prefs");
+    let prefs_file = prefs_dir.path().join("review.json");
     let sock_path = repo.path().join("hub.sock");
 
     let env = make_local_repo_env(repo.path(), false);

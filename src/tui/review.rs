@@ -4,35 +4,43 @@
 //! - the dedicated tmux review pane (`penguins __review`, `ReviewPane` + `run_review_pane_loop`)
 //! - the `--no-tmux` standalone fullscreen overlay inside [`crate::tui::thread_pane::ThreadPane`]
 
+mod actions;
 mod diff_view;
 mod input;
 mod overlays;
 mod pane;
+mod persistence;
+mod refresh;
 mod render;
+mod session;
 
 use crate::protocol::{BranchInfo, HubClient, HubRequest, HubResponse};
 use crate::review::{
-    CollapseHint, CommentAnchor, FileVersionDigest, ReviewComment, ReviewFileChange,
-    ReviewLayoutPrefs, ReviewScope, ReviewSnapshot, ReviewSnapshotRequest,
-    load_review_layout_prefs, load_review_layout_prefs_at, save_review_layout_prefs,
-    save_review_layout_prefs_at,
+    FileVersionDigest, NewerChangesNotice, PersistedThreadReview, ResolvedThreadCheckout,
+    ReviewComment, ReviewFileChange, ReviewLayoutPrefs, ReviewScope, ReviewSnapshot,
+    ReviewSnapshotRequest, load_review_layout_prefs, load_review_layout_prefs_at,
+    load_thread_review_at, save_review_layout_prefs, save_review_layout_prefs_at,
+    viewed_version_digest,
 };
 use crate::theme::Theme;
-use diff_view::{DiffDisplayRow, build_diff_rows};
-use overlays::{BaselineSelectorState, ReviewCommentEditor};
+use overlays::{BaselineSelectorState, ReviewCommentDraft, ReviewCommentEditor};
 use ratatui::layout::Rect;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use diff_view::{
     DiffRowKind, change_badge, collapse_reason_label, file_display_name, format_anchor_tag,
 };
 pub use pane::{ReviewPane, run_review_pane_loop};
+pub use session::ThreadReviewSession;
 
 const TOAST_TTL: Duration = Duration::from_secs(3);
 static NEXT_COMMENT_SEQ: AtomicU64 = AtomicU64::new(1);
+type ChangeProbeResult = ((String, String), String, Option<NewerChangesNotice>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewFocus {
@@ -59,177 +67,26 @@ pub struct ReviewTarget {
     pub thread_id: String,
 }
 
-pub struct ThreadReviewSession {
-    pub snapshot: ReviewSnapshot,
-    pub scope: ReviewScope,
-    pub remembered_base: Option<String>,
-    pub fallback_turn_id: Option<String>,
-    pub selected_file_idx: usize,
-    pub collapsed_files: BTreeSet<String>,
-    pub known_paths: BTreeSet<String>,
-    pub viewed_files: BTreeMap<String, Option<FileVersionDigest>>,
-    pub comments: Vec<ReviewComment>,
-    pub focus: ReviewFocus,
-    pub nav_scroll: usize,
-    pub diff_scroll: usize,
-    pub diff_cursor: usize,
-    pub visual_anchor: Option<usize>,
-    pub search_query: String,
-    pub search_matches: Vec<usize>,
-    pub search_match_idx: usize,
-    pub rows: Vec<DiffDisplayRow>,
+fn checkout_matches_snapshot(checkout: &ResolvedThreadCheckout, snapshot: &ReviewSnapshot) -> bool {
+    checkout.env_id == snapshot.checkout.env_id
+        && checkout.project_id == snapshot.checkout.project_id
+        && checkout.thread_id == snapshot.checkout.thread_id
+        && checkout.worktree == snapshot.checkout.worktree
 }
 
-impl ThreadReviewSession {
-    pub fn from_snapshot(
-        snapshot: ReviewSnapshot,
-        scope: ReviewScope,
-        remembered_base: Option<String>,
-        fallback_turn_id: Option<String>,
-    ) -> Self {
-        let mut collapsed_files = BTreeSet::new();
-        let mut known_paths = BTreeSet::new();
-        for file in &snapshot.files {
-            known_paths.insert(file.path.clone());
-            if file.collapse_hint != CollapseHint::None {
-                collapsed_files.insert(file.path.clone());
-            }
-        }
-        let comments = Vec::new();
-        let rows = build_diff_rows(&snapshot, &collapsed_files, &comments);
-        Self {
-            snapshot,
-            scope,
-            remembered_base,
-            fallback_turn_id,
-            selected_file_idx: 0,
-            collapsed_files,
-            known_paths,
-            viewed_files: BTreeMap::new(),
-            comments,
-            focus: ReviewFocus::Diff,
-            nav_scroll: 0,
-            diff_scroll: 0,
-            diff_cursor: 0,
-            visual_anchor: None,
-            search_query: String::new(),
-            search_matches: Vec::new(),
-            search_match_idx: 0,
-            rows,
-        }
-    }
-
-    pub fn apply_refreshed_snapshot(&mut self, snapshot: ReviewSnapshot) {
-        let prev_path = self
-            .snapshot
-            .files
-            .get(self.selected_file_idx)
-            .map(|f| f.path.clone());
-        let mut new_known = BTreeSet::new();
-        let mut active_versions: BTreeMap<String, Option<FileVersionDigest>> = BTreeMap::new();
-        for file in &snapshot.files {
-            new_known.insert(file.path.clone());
-            if !self.known_paths.contains(&file.path) && file.collapse_hint != CollapseHint::None {
-                self.collapsed_files.insert(file.path.clone());
-            }
-            active_versions.insert(file.path.clone(), file_version_key(file));
-        }
-        self.collapsed_files.retain(|p| new_known.contains(p));
-        self.viewed_files
-            .retain(|path, saved_ver| active_versions.get(path) == Some(saved_ver));
-        self.known_paths = new_known;
-        self.snapshot = snapshot;
-        self.selected_file_idx = prev_path
-            .and_then(|p| self.snapshot.files.iter().position(|f| f.path == p))
-            .unwrap_or_else(|| {
-                self.selected_file_idx
-                    .min(self.snapshot.files.len().saturating_sub(1))
-            });
-        self.visual_anchor = None;
-        self.rebuild_rows();
-        self.clamp_cursors();
-    }
-
-    pub fn rebuild_rows(&mut self) {
-        self.rows = build_diff_rows(&self.snapshot, &self.collapsed_files, &self.comments);
-        self.recompute_search_matches();
-        self.clamp_cursors();
-    }
-
-    pub fn is_file_viewed(&self, path: &str) -> bool {
-        self.viewed_files.contains_key(path)
-    }
-
-    pub fn viewed_count(&self) -> usize {
-        self.snapshot
-            .files
-            .iter()
-            .filter(|f| self.viewed_files.contains_key(&f.path))
-            .count()
-    }
-
-    pub fn comment_count_for(&self, path: &str) -> usize {
-        self.comments.iter().filter(|c| c.path == path).count()
-    }
-
-    pub fn file_header_row(&self, file_idx: usize) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|r| r.file_idx == file_idx && r.is_file_header())
-    }
-
-    pub fn sync_selected_file_from_cursor(&mut self) {
-        if let Some(row) = self.rows.get(self.diff_cursor)
-            && row.file_idx < self.snapshot.files.len()
-        {
-            self.selected_file_idx = row.file_idx;
-        }
-    }
-
-    pub fn clamp_cursors(&mut self) {
-        if self.snapshot.files.is_empty() {
-            self.selected_file_idx = 0;
-        } else if self.selected_file_idx >= self.snapshot.files.len() {
-            self.selected_file_idx = self.snapshot.files.len() - 1;
-        }
-        if self.rows.is_empty() {
-            self.diff_cursor = 0;
-            self.diff_scroll = 0;
-            self.visual_anchor = None;
-        } else {
-            if self.diff_cursor >= self.rows.len() {
-                self.diff_cursor = self.rows.len() - 1;
-            }
-            if self.diff_scroll >= self.rows.len() {
-                self.diff_scroll = self.rows.len() - 1;
-            }
-            if let Some(anchor) = self.visual_anchor
-                && anchor >= self.rows.len()
-            {
-                self.visual_anchor = Some(self.rows.len() - 1);
-            }
-        }
-    }
-
-    pub fn recompute_search_matches(&mut self) {
-        let needle = self.search_query.trim().to_ascii_lowercase();
-        if needle.is_empty() {
-            self.search_matches.clear();
-            self.search_match_idx = 0;
-            return;
-        }
-        self.search_matches = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, row)| {
-                (!matches!(row.kind, DiffRowKind::Spacer) && row.search_text.contains(&needle))
-                    .then_some(idx)
-            })
-            .collect();
-        if self.search_match_idx >= self.search_matches.len() {
-            self.search_match_idx = 0;
-        }
+fn resolve_review_checkout(
+    client: &mut dyn HubClient,
+    env_id: &str,
+    thread_id: &str,
+) -> Result<ResolvedThreadCheckout, String> {
+    match client.request(HubRequest::ResolveThreadCheckout {
+        env_id: env_id.to_owned(),
+        thread_id: thread_id.to_owned(),
+    }) {
+        Ok(HubResponse::ThreadCheckout(checkout)) => Ok(checkout),
+        Ok(HubResponse::Error(err)) => Err(err),
+        Ok(_) => Err("Unexpected Hub response resolving Thread checkout.".into()),
+        Err(err) => Err(err),
     }
 }
 
@@ -252,7 +109,9 @@ pub struct ReviewWorkspace {
     pub branches_cache: HashMap<(String, String), Vec<BranchInfo>>,
     pub layout_prefs: ReviewLayoutPrefs,
     pub prefs_path: Option<PathBuf>,
+    pub store_dir: Option<PathBuf>,
     pub persist_layout: bool,
+    pub change_watch_enabled: bool,
     pub mode: ReviewRenderMode,
     pub theme: Theme,
     pub mouse_enabled: bool,
@@ -269,6 +128,17 @@ pub struct ReviewWorkspace {
     diff_area: Rect,
     diff_viewport_height: usize,
     nav_viewport_height: usize,
+    change_probe_rx: Option<Receiver<ChangeProbeResult>>,
+    change_probe_tx: Option<Sender<ChangeProbeResult>>,
+    change_probe_in_flight: bool,
+    last_change_probe_at: Option<Instant>,
+    change_probe_stop: Arc<AtomicBool>,
+}
+
+impl Drop for ReviewWorkspace {
+    fn drop(&mut self) {
+        self.change_probe_stop.store(true, Ordering::Relaxed);
+    }
 }
 
 impl ReviewWorkspace {
@@ -289,7 +159,9 @@ impl ReviewWorkspace {
             branches_cache: HashMap::new(),
             layout_prefs,
             prefs_path: None,
+            store_dir: None,
             persist_layout,
+            change_watch_enabled: false,
             mode,
             theme: Theme::detect(),
             mouse_enabled,
@@ -304,6 +176,11 @@ impl ReviewWorkspace {
             diff_area: Rect::default(),
             diff_viewport_height: 16,
             nav_viewport_height: 16,
+            change_probe_rx: None,
+            change_probe_tx: None,
+            change_probe_in_flight: false,
+            last_change_probe_at: None,
+            change_probe_stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -409,7 +286,7 @@ impl ReviewWorkspace {
         self.open_for(env_id, thread_id, scope_override, fallback_turn_id, client)
     }
 
-    fn record_open_error(
+    pub(crate) fn record_open_error(
         &mut self,
         target: ReviewTarget,
         requested: PendingReviewRequest,
@@ -451,34 +328,179 @@ impl ReviewWorkspace {
             env_id: env_id.to_owned(),
             thread_id: thread_id.to_owned(),
         };
-        self.follow_target = Some(target.clone());
         let key = (env_id.to_owned(), thread_id.to_owned());
+        let resolved_checkout = if self.sessions.contains_key(&key) {
+            Some(resolve_review_checkout(client, env_id, thread_id)?)
+        } else {
+            None
+        };
+        let identity_changed = resolved_checkout.as_ref().is_some_and(|checkout| {
+            self.sessions.get(&key).is_some_and(|sess| {
+                sess.snapshot.checkout.env_id != checkout.env_id
+                    || sess.snapshot.checkout.project_id != checkout.project_id
+                    || sess.snapshot.checkout.thread_id != checkout.thread_id
+                    || sess.snapshot.checkout.worktree != checkout.worktree
+            })
+        });
+        if (self.origin.as_ref() != Some(&target) || identity_changed)
+            && let Err(err) = self.flush_persistence()
+        {
+            self.set_toast(format!("Review switch stopped: {err}"));
+            return Err(err);
+        }
+        self.follow_target = Some(target.clone());
 
         // Restore existing per-Thread session when no explicit scope override was requested
-        // and the session is not currently in an errored state.
+        // and the session is not currently in an errored state. If the in-memory session is
+        // clean (`!ui_dirty`), catch up with any newer store revision; if dirty (including conflict),
+        // retain local edits and warn without losing data.
         if scope_override.is_none()
             && !self.errors.contains_key(&key)
+            && !identity_changed
             && self.sessions.contains_key(&key)
         {
+            let mut drop_clean_session = false;
+            let mut replace_with_persisted: Option<(
+                PersistedThreadReview,
+                ReviewSnapshot,
+                Option<String>,
+            )> = None;
+            if self.is_store_enabled()
+                && let Some(ref store_dir) = self.store_dir
+                && let Some(sess) = self.sessions.get_mut(&key)
+                && !sess.ui_dirty
+            {
+                let c = &sess.snapshot.checkout;
+                if let Ok(Some(mut loaded)) = load_thread_review_at(
+                    store_dir,
+                    &c.env_id,
+                    &c.project_id,
+                    &c.thread_id,
+                    &c.worktree,
+                ) && loaded.record.revision != sess.merge_base.revision
+                {
+                    if loaded.record.active_snapshot_id.as_deref()
+                        == Some(sess.snapshot.snapshot_id.as_str())
+                    {
+                        sess.apply_persisted_sync(&loaded.record);
+                    } else if let Some(saved_snap) = loaded.unfinished_snapshot.take() {
+                        replace_with_persisted =
+                            Some((loaded.record, saved_snap, loaded.snapshot_recovery_warning));
+                    } else {
+                        drop_clean_session = true;
+                    }
+                }
+            }
+            if let Some((record, saved_snap, warn)) = replace_with_persisted {
+                let mut nav_open = self.layout_prefs.navigator_open;
+                let mut sess =
+                    ThreadReviewSession::from_persisted(saved_snap, record, warn, &mut nav_open);
+                self.layout_prefs.navigator_open = nav_open;
+                if let Some(turn_id) = fallback_turn_id.clone() {
+                    sess.fallback_turn_id = Some(turn_id);
+                }
+                self.sessions.insert(key.clone(), sess);
+            } else if drop_clean_session {
+                self.sessions.remove(&key);
+            }
+            if self.sessions.contains_key(&key) {
+                self.origin = Some(target);
+                self.open = true;
+                self.clear_transient_overlays();
+                if let Some(turn_id) = fallback_turn_id {
+                    if let Some(sess) = self.sessions.get_mut(&key) {
+                        sess.fallback_turn_id = Some(turn_id.clone());
+                    }
+                    self.set_toast(format!(
+                        "Turn {turn_id} scope unavailable (attribution unavailable); showing Thread scope."
+                    ));
+                } else if let Some(warn) = self
+                    .active_session()
+                    .and_then(|s| s.persistence_warning.clone())
+                {
+                    self.set_toast(warn);
+                }
+                if self.change_watch_enabled {
+                    self.trigger_change_check();
+                }
+                return Ok(true);
+            }
+        }
+
+        let mut loaded_persisted =
+            if self.is_store_enabled() && (!self.sessions.contains_key(&key) || identity_changed) {
+                match self.load_persisted_for_target(env_id, thread_id, client) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let requested_scope = scope_override.unwrap_or_default();
+                        self.record_open_error(
+                            target,
+                            PendingReviewRequest {
+                                scope: requested_scope,
+                                remembered_base: None,
+                                fallback_turn_id,
+                            },
+                            err.clone(),
+                        );
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+
+        let mut persistence_warn = loaded_persisted.as_ref().and_then(|(_, warn)| warn.clone());
+
+        if scope_override.is_none()
+            && let Some((ref mut loaded, _)) = loaded_persisted
+            && let Some(saved_snap) = loaded.unfinished_snapshot.take()
+        {
+            let record = std::mem::take(&mut loaded.record);
+            self.errors.remove(&key);
+            self.pending_requests.remove(&key);
+            let mut nav_open = self.layout_prefs.navigator_open;
+            let mut sess = ThreadReviewSession::from_persisted(
+                saved_snap,
+                record,
+                persistence_warn.take(),
+                &mut nav_open,
+            );
+            self.layout_prefs.navigator_open = nav_open;
+            if let Some(turn_id) = fallback_turn_id.clone() {
+                sess.fallback_turn_id = Some(turn_id);
+            }
+            self.sessions.insert(key, sess);
             self.origin = Some(target);
             self.open = true;
             self.clear_transient_overlays();
             if let Some(turn_id) = fallback_turn_id {
-                if let Some(sess) = self.sessions.get_mut(&key) {
-                    sess.fallback_turn_id = Some(turn_id.clone());
-                }
                 self.set_toast(format!(
                     "Turn {turn_id} scope unavailable (attribution unavailable); showing Thread scope."
                 ));
+            } else if let Some(warn) = self
+                .active_session()
+                .and_then(|s| s.persistence_warning.clone())
+            {
+                self.set_toast(warn);
+            }
+            if self.change_watch_enabled {
+                self.trigger_change_check();
             }
             return Ok(true);
         }
 
-        let has_scope_override = scope_override.is_some();
+        let persisted_record = loaded_persisted.map(|(l, _)| l.record);
         let requested_scope = scope_override.unwrap_or_else(|| {
             self.sessions
                 .get(&key)
+                .filter(|_| !identity_changed)
                 .map(|s| s.scope.clone())
+                .or_else(|| {
+                    persisted_record
+                        .as_ref()
+                        .and_then(|r| r.worktree_prefs.as_ref())
+                        .and_then(|p| p.preferred_scope.clone())
+                })
                 .unwrap_or_default()
         });
         let remembered_base = match &requested_scope {
@@ -488,13 +510,30 @@ impl ReviewWorkspace {
             _ => self
                 .sessions
                 .get(&key)
-                .and_then(|s| s.remembered_base.clone()),
+                .filter(|_| !identity_changed)
+                .and_then(|s| s.remembered_base.clone())
+                .or_else(|| {
+                    persisted_record
+                        .as_ref()
+                        .and_then(|r| r.worktree_prefs.as_ref())
+                        .and_then(|p| p.remembered_base.clone())
+                }),
         };
+        let previous_reviewed = self
+            .sessions
+            .get(&key)
+            .filter(|_| !identity_changed)
+            .and_then(|s| self.load_latest_baseline_for_session(s))
+            .or_else(|| {
+                persisted_record
+                    .as_ref()
+                    .and_then(|r| r.reviewed_baseline.clone())
+            });
 
         let request = ReviewSnapshotRequest {
             scope: requested_scope.clone(),
             remembered_base: remembered_base.clone(),
-            previous_reviewed: None,
+            previous_reviewed,
             ..ReviewSnapshotRequest::default()
         };
 
@@ -504,9 +543,42 @@ impl ReviewWorkspace {
             request,
         }) {
             Ok(HubResponse::ReviewSnapshot(snapshot)) => {
+                if let Some(checkout) = resolved_checkout.as_ref()
+                    && !checkout_matches_snapshot(checkout, &snapshot)
+                {
+                    return Err(
+                        "Thread checkout changed during review capture; retry the review open."
+                            .into(),
+                    );
+                }
                 self.errors.remove(&key);
                 self.pending_requests.remove(&key);
-                if !has_scope_override && let Some(sess) = self.sessions.get_mut(&key) {
+                if identity_changed {
+                    let replacement = if let Some(record) = persisted_record {
+                        let mut navigator_open = self.layout_prefs.navigator_open;
+                        let mut sess = ThreadReviewSession::from_persisted(
+                            *snapshot,
+                            record,
+                            persistence_warn.clone(),
+                            &mut navigator_open,
+                        );
+                        sess.scope = requested_scope.clone();
+                        sess.remembered_base = remembered_base.clone();
+                        sess.fallback_turn_id = fallback_turn_id.clone();
+                        self.layout_prefs.navigator_open = navigator_open;
+                        sess
+                    } else {
+                        ThreadReviewSession::from_snapshot(
+                            *snapshot,
+                            requested_scope.clone(),
+                            remembered_base.clone(),
+                            fallback_turn_id.clone(),
+                        )
+                    };
+                    self.sessions.insert(key.clone(), replacement);
+                } else if let Some(sess) = self.sessions.get_mut(&key) {
+                    sess.scope = requested_scope;
+                    sess.remembered_base = remembered_base;
                     sess.apply_refreshed_snapshot(*snapshot);
                     if let Some(turn_id) = fallback_turn_id.clone() {
                         sess.fallback_turn_id = Some(turn_id);
@@ -518,18 +590,36 @@ impl ReviewWorkspace {
                         remembered_base,
                         fallback_turn_id.clone(),
                     );
+                    if let Some(record) = persisted_record {
+                        sess.init_from_persisted_record(record);
+                    }
                     if self.layout_prefs.navigator_open && sess.snapshot.files.is_empty() {
                         sess.focus = ReviewFocus::Diff;
                     }
-                    self.sessions.insert(key, sess);
+                    self.sessions.insert(key.clone(), sess);
                 }
                 self.origin = Some(target);
                 self.open = true;
                 self.clear_transient_overlays();
+                self.persist_active_snapshot();
+                if let Some(warn) = persistence_warn
+                    && let Some(sess) = self.sessions.get_mut(&key)
+                    && sess.persistence_warning.is_none()
+                {
+                    sess.persistence_warning = Some(warn);
+                }
+                if self.change_watch_enabled {
+                    self.trigger_change_check();
+                }
                 if let Some(turn_id) = fallback_turn_id {
                     self.set_toast(format!(
                         "Turn {turn_id} scope unavailable (attribution unavailable); showing Thread scope."
                     ));
+                } else if let Some(warn) = self
+                    .active_session()
+                    .and_then(|s| s.persistence_warning.clone())
+                {
+                    self.set_toast(warn);
                 }
                 Ok(true)
             }
@@ -615,101 +705,71 @@ impl ReviewWorkspace {
         }
     }
 
-    pub fn refresh_active(&mut self, client: &mut dyn HubClient) {
-        let Some(origin) = self.origin.clone() else {
-            return;
-        };
-        let key = (origin.env_id.clone(), origin.thread_id.clone());
-        let (scope, remembered_base) = self
-            .sessions
-            .get(&key)
-            .map(|s| (s.scope.clone(), s.remembered_base.clone()))
-            .or_else(|| {
-                self.pending_requests
-                    .get(&key)
-                    .map(|p| (p.scope.clone(), p.remembered_base.clone()))
-            })
-            .unwrap_or_default();
-        let request = ReviewSnapshotRequest {
-            scope,
-            remembered_base,
-            previous_reviewed: None,
-            ..ReviewSnapshotRequest::default()
-        };
-        match client.request(HubRequest::CaptureReviewSnapshot {
-            env_id: origin.env_id,
-            thread_id: origin.thread_id,
-            request,
-        }) {
-            Ok(HubResponse::ReviewSnapshot(snapshot)) => {
-                self.errors.remove(&key);
-                let pending = self.pending_requests.remove(&key);
-                if let Some(sess) = self.sessions.get_mut(&key) {
-                    sess.apply_refreshed_snapshot(*snapshot);
-                } else {
-                    let pending = pending.unwrap_or(PendingReviewRequest {
-                        scope: ReviewScope::Auto,
-                        remembered_base: None,
-                        fallback_turn_id: None,
-                    });
-                    let mut sess = ThreadReviewSession::from_snapshot(
-                        *snapshot,
-                        pending.scope,
-                        pending.remembered_base,
-                        pending.fallback_turn_id.clone(),
-                    );
-                    if self.layout_prefs.navigator_open && sess.snapshot.files.is_empty() {
-                        sess.focus = ReviewFocus::Diff;
-                    }
-                    self.sessions.insert(key, sess);
-                    if let Some(turn_id) = pending.fallback_turn_id {
-                        self.set_toast(format!(
-                            "Turn {turn_id} scope unavailable (attribution unavailable); showing Thread scope."
-                        ));
-                        return;
-                    }
-                }
-                self.set_toast("Refreshed review snapshot");
-            }
-            Ok(HubResponse::Error(err)) => {
-                self.errors.insert(key, err.clone());
-                self.set_toast(err);
-            }
-            Ok(_) => {
-                let err = "Unexpected Hub response during review refresh.".to_owned();
-                if !self.sessions.contains_key(&key) || self.errors.contains_key(&key) {
-                    self.errors.insert(key, err.clone());
-                }
-                self.set_toast(err);
-            }
-            Err(err) => {
-                let msg = format!("Refresh failed: {err}");
-                if !self.sessions.contains_key(&key) || self.errors.contains_key(&key) {
-                    self.errors.insert(key, msg.clone());
-                }
-                self.set_toast(msg);
-            }
-        }
-    }
-
     pub fn switch_scope(&mut self, scope: ReviewScope, client: &mut dyn HubClient) {
         let Some(origin) = self.origin.clone() else {
             return;
         };
         let key = (origin.env_id.clone(), origin.thread_id.clone());
+        let resolved_checkout =
+            match resolve_review_checkout(client, &origin.env_id, &origin.thread_id) {
+                Ok(checkout) => checkout,
+                Err(err) => {
+                    self.set_toast(format!("Baseline switch failed: {err}"));
+                    return;
+                }
+            };
+        let destination_record = if self.is_store_enabled()
+            && let Some(store_dir) = self.store_dir.as_deref()
+        {
+            load_thread_review_at(
+                store_dir,
+                &resolved_checkout.env_id,
+                &resolved_checkout.project_id,
+                &resolved_checkout.thread_id,
+                &resolved_checkout.worktree,
+            )
+            .ok()
+            .flatten()
+            .map(|loaded| loaded.record)
+        } else {
+            None
+        };
+        let identity_changed = self.sessions.get(&key).is_some_and(|sess| {
+            sess.snapshot.checkout.env_id != resolved_checkout.env_id
+                || sess.snapshot.checkout.project_id != resolved_checkout.project_id
+                || sess.snapshot.checkout.thread_id != resolved_checkout.thread_id
+                || sess.snapshot.checkout.worktree != resolved_checkout.worktree
+        });
+        if identity_changed && let Err(err) = self.flush_persistence() {
+            self.set_toast(format!("Baseline switch stopped: {err}"));
+            return;
+        }
         let remembered_base = match &scope {
             ReviewScope::Branch {
                 base_ref: Some(base),
             } => Some(base.clone()),
+            _ if identity_changed => destination_record
+                .as_ref()
+                .and_then(|record| record.worktree_prefs.as_ref())
+                .and_then(|prefs| prefs.remembered_base.clone()),
             _ => self
                 .sessions
                 .get(&key)
                 .and_then(|s| s.remembered_base.clone()),
         };
+        let previous_reviewed = if identity_changed {
+            destination_record
+                .as_ref()
+                .and_then(|record| record.reviewed_baseline.clone())
+        } else {
+            self.sessions
+                .get(&key)
+                .and_then(|s| self.load_latest_baseline_for_session(s))
+        };
         let request = ReviewSnapshotRequest {
             scope: scope.clone(),
             remembered_base: remembered_base.clone(),
-            previous_reviewed: None,
+            previous_reviewed,
             ..ReviewSnapshotRequest::default()
         };
         match client.request(HubRequest::CaptureReviewSnapshot {
@@ -718,8 +778,35 @@ impl ReviewWorkspace {
             request,
         }) {
             Ok(HubResponse::ReviewSnapshot(snapshot)) => {
+                if !checkout_matches_snapshot(&resolved_checkout, &snapshot) {
+                    self.set_toast(
+                        "Baseline switch stopped because the Thread checkout changed during capture.",
+                    );
+                    return;
+                }
                 self.errors.remove(&key);
-                if let Some(sess) = self.sessions.get_mut(&key) {
+                if identity_changed {
+                    let mut navigator_open = self.layout_prefs.navigator_open;
+                    let mut sess = if let Some(record) = destination_record {
+                        ThreadReviewSession::from_persisted(
+                            *snapshot,
+                            record,
+                            None,
+                            &mut navigator_open,
+                        )
+                    } else {
+                        ThreadReviewSession::from_snapshot(
+                            *snapshot,
+                            scope.clone(),
+                            remembered_base.clone(),
+                            None,
+                        )
+                    };
+                    sess.scope = scope.clone();
+                    sess.remembered_base = remembered_base.clone();
+                    self.layout_prefs.navigator_open = navigator_open;
+                    self.sessions.insert(key.clone(), sess);
+                } else if let Some(sess) = self.sessions.get_mut(&key) {
                     sess.scope = scope;
                     sess.remembered_base = remembered_base;
                     sess.apply_refreshed_snapshot(*snapshot);
@@ -730,182 +817,17 @@ impl ReviewWorkspace {
                     );
                 }
                 self.baseline_menu = None;
-                self.set_toast("Updated comparison baseline");
+                if self.persist_active_snapshot() {
+                    self.set_toast("Updated comparison baseline");
+                }
             }
             Ok(HubResponse::Error(err)) => self.set_toast(err),
             Ok(_) => self.set_toast("Unexpected Hub response switching baseline."),
             Err(err) => self.set_toast(format!("Baseline switch failed: {err}")),
         }
     }
-
-    pub fn toggle_navigator(&mut self) {
-        self.layout_prefs.navigator_open = !self.layout_prefs.navigator_open;
-        if !self.layout_prefs.navigator_open
-            && let Some(sess) = self.active_session_mut()
-            && sess.focus == ReviewFocus::Navigator
-        {
-            sess.focus = ReviewFocus::Diff;
-        }
-        self.save_layout();
-    }
-
-    pub fn save_layout(&mut self) {
-        if !self.persist_layout {
-            return;
-        }
-        let res = if let Some(ref path) = self.prefs_path {
-            save_review_layout_prefs_at(path, &self.layout_prefs)
-        } else {
-            save_review_layout_prefs(&self.layout_prefs)
-        };
-        if let Err(err) = res {
-            self.set_toast(format!("Could not save review layout: {err}"));
-        }
-    }
-
-    pub fn open_baseline_selector(&mut self, client: &mut dyn HubClient) {
-        let Some(origin) = self.origin.clone() else {
-            return;
-        };
-        let key = (origin.env_id.clone(), origin.thread_id.clone());
-        let Some((comparison, remembered, project_id, available_turns)) =
-            self.sessions.get(&key).map(|s| {
-                (
-                    s.snapshot.comparison.clone(),
-                    s.remembered_base.clone(),
-                    s.snapshot.checkout.project_id.clone(),
-                    s.snapshot.available_turns.clone(),
-                )
-            })
-        else {
-            return;
-        };
-        let branches = match client.request(HubRequest::ListBranches {
-            env_id: origin.env_id.clone(),
-            project_id,
-        }) {
-            Ok(HubResponse::Branches(b)) => {
-                self.branches_cache.insert(key, b.clone());
-                b
-            }
-            _ => self.branches_cache.get(&key).cloned().unwrap_or_default(),
-        };
-        self.baseline_menu = Some(BaselineSelectorState::new(
-            comparison,
-            branches,
-            remembered.as_deref(),
-            available_turns,
-        ));
-    }
-
-    pub fn toggle_viewed_current(&mut self) {
-        let Some(sess) = self.active_session_mut() else {
-            return;
-        };
-        if sess.focus == ReviewFocus::Diff {
-            sess.sync_selected_file_from_cursor();
-        }
-        let Some(file) = sess.snapshot.files.get(sess.selected_file_idx).cloned() else {
-            return;
-        };
-        if sess.viewed_files.remove(&file.path).is_some() {
-            self.set_toast(format!("Unmarked viewed: {}", crate::one_line(&file.path)));
-        } else {
-            sess.viewed_files
-                .insert(file.path.clone(), file_version_key(&file));
-            self.set_toast(format!("Marked viewed: {}", crate::one_line(&file.path)));
-        }
-    }
-
-    pub fn mark_viewed_and_advance(&mut self) {
-        let Some(sess) = self.active_session_mut() else {
-            return;
-        };
-        if sess.focus == ReviewFocus::Diff {
-            sess.sync_selected_file_from_cursor();
-        }
-        let len = sess.snapshot.files.len();
-        if len == 0 {
-            return;
-        }
-        let cur = sess.selected_file_idx.min(len - 1);
-        let file = sess.snapshot.files[cur].clone();
-        sess.viewed_files
-            .insert(file.path.clone(), file_version_key(&file));
-
-        let next_unviewed = ((cur + 1)..len).chain(0..cur).find(|&idx| {
-            !sess
-                .viewed_files
-                .contains_key(&sess.snapshot.files[idx].path)
-        });
-
-        if let Some(next_idx) = next_unviewed {
-            sess.selected_file_idx = next_idx;
-            if let Some(row_idx) = sess.file_header_row(next_idx) {
-                sess.diff_cursor = row_idx;
-                sess.diff_scroll = row_idx;
-            }
-            let next_path = crate::one_line(&sess.snapshot.files[next_idx].path);
-            self.set_toast(format!("Viewed -> next unviewed: {next_path}"));
-        } else {
-            self.set_toast(format!("All {len} files marked viewed"));
-        }
-    }
-
-    pub fn save_or_update_comment(
-        &mut self,
-        existing_id: Option<String>,
-        path: String,
-        anchor: CommentAnchor,
-        target_digest: Option<FileVersionDigest>,
-        excerpt: String,
-        body: String,
-    ) {
-        let Some(sess) = self.active_session_mut() else {
-            return;
-        };
-        if let Some(id) = existing_id
-            && let Some(comment) = sess.comments.iter_mut().find(|c| c.id == id)
-        {
-            comment.body = body;
-            comment.excerpt = excerpt;
-            comment.anchor = anchor;
-            comment.target_digest = target_digest;
-        } else {
-            let seq = NEXT_COMMENT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            sess.comments.push(ReviewComment {
-                id: format!("rc-{now_ms}-{seq}"),
-                path,
-                anchor,
-                target_digest,
-                excerpt,
-                body,
-                stale: false,
-                stale_reason: None,
-                created_at_ms: now_ms,
-            });
-        }
-        sess.visual_anchor = None;
-        sess.rebuild_rows();
-        self.set_toast("Saved local review comment");
-    }
-
-    pub fn delete_comment(&mut self, comment_id: &str) {
-        let Some(sess) = self.active_session_mut() else {
-            return;
-        };
-        sess.comments.retain(|c| c.id != comment_id);
-        sess.rebuild_rows();
-        self.set_toast("Removed local review comment");
-    }
 }
 
 pub fn file_version_key(file: &ReviewFileChange) -> Option<FileVersionDigest> {
-    file.new_version
-        .clone()
-        .or_else(|| file.old_version.clone())
+    viewed_version_digest(file).or_else(|| file.old_version.clone())
 }

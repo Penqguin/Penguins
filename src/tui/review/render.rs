@@ -26,8 +26,17 @@ impl ReviewWorkspace {
         self.diff_area = Rect::default();
 
         let Some(origin) = self.origin.clone() else {
+            let msg = self
+                .toast()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "No Thread selected for review.".to_owned());
+            let style = if self.toast().is_some() {
+                self.theme.error()
+            } else {
+                self.theme.dim()
+            };
             frame.render_widget(
-                Paragraph::new("No Thread selected for review.").style(self.theme.dim()),
+                Paragraph::new(msg).style(style).wrap(Wrap { trim: false }),
                 area,
             );
             return;
@@ -229,8 +238,16 @@ impl ReviewWorkspace {
         };
         let viewed = sess.viewed_count();
         let total = snap.files.len();
+        let stale_comments = sess.comments.iter().filter(|c| c.stale).count();
+        let comment_summary = if sess.comments.is_empty() {
+            String::new()
+        } else if stale_comments > 0 {
+            format!(" · {}c ({stale_comments} stale)", sess.comments.len())
+        } else {
+            format!(" · {}c", sess.comments.len())
+        };
         let stats = format!(
-            "{viewed}/{total} viewed · +{} -{}",
+            "{viewed}/{total} viewed · +{} -{}{comment_summary}",
             snap.total_stats.added_lines, snap.total_stats.removed_lines
         );
 
@@ -279,6 +296,33 @@ impl ReviewWorkspace {
     fn build_warning_lines(&self, sess: &ThreadReviewSession, width: usize) -> Vec<Line<'static>> {
         let snap = &sess.snapshot;
         let mut raw_lines = Vec::new();
+
+        if let Some(ref notice) = sess.newer_changes {
+            raw_lines.push(Line::styled(
+                format!(
+                    "! NEWER EDITS DETECTED ({}) — snapshot frozen while reading; press r to refresh",
+                    one_line(&notice.summary)
+                ),
+                self.theme.warning_bold(),
+            ));
+        }
+
+        let stale_count = sess.comments.iter().filter(|c| c.stale).count();
+        if stale_count > 0 {
+            raw_lines.push(Line::styled(
+                format!(
+                    "! {stale_count} STALE COMMENT(S) — original excerpts preserved; inspect [STALE] entries or edit with c"
+                ),
+                self.theme.warning_bold(),
+            ));
+        }
+
+        if let Some(ref warn) = sess.persistence_warning {
+            raw_lines.push(Line::styled(
+                format!("! Review persistence warning: {}", one_line(warn)),
+                self.theme.warning(),
+            ));
+        }
 
         if let Some(turn_id) = &sess.fallback_turn_id {
             raw_lines.push(Line::styled(
@@ -388,6 +432,7 @@ impl ReviewWorkspace {
                     let viewed = sess.is_file_viewed(&file.path);
                     let collapsed = sess.collapsed_files.contains(&file.path);
                     let c_count = sess.comment_count_for(&file.path);
+                    let stale_count = sess.stale_comment_count_for(&file.path);
 
                     let check = if viewed { "✓" } else { " " };
                     let chevron = if collapsed { "▸" } else { "▾" };
@@ -399,7 +444,9 @@ impl ReviewWorkspace {
                     } else {
                         String::new()
                     };
-                    let comments_tag = if c_count > 0 {
+                    let comments_tag = if c_count > 0 && stale_count > 0 {
+                        format!(" [{c_count}c,{stale_count}!]")
+                    } else if c_count > 0 {
                         format!(" [{c_count}c]")
                     } else {
                         String::new()
@@ -444,7 +491,7 @@ impl ReviewWorkspace {
         }
         self.diff_viewport_height = inner.height as usize;
 
-        if sess.snapshot.files.is_empty() {
+        if sess.snapshot.files.is_empty() && sess.rows.is_empty() {
             frame.render_widget(
                 Paragraph::new(vec![
                     Line::raw(""),

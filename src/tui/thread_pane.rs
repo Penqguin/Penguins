@@ -240,7 +240,23 @@ impl ThreadPane {
         let mut side_chat = SideChatState::new(config.side_chat_width);
         side_chat.composer.shortcuts = shortcuts.labels.clone();
         let show_startup_art = thread_id.is_none();
-        let persist_review = state.backing_path().is_some();
+        let review = if let Some(backing) = state.backing_path() {
+            let prefs_path = std::env::var(crate::review::baseline::prefs::PREFS_PATH_ENV)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| backing.with_file_name("review-prefs.json"));
+            let store_dir = std::env::var(crate::review::REVIEW_STORE_DIR_ENV)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| backing.with_file_name("review-state"));
+            ReviewWorkspace::new(ReviewRenderMode::StandaloneFullscreen, config.mouse, true)
+                .with_prefs_path(Some(prefs_path))
+                .with_store_dir(Some(store_dir))
+        } else {
+            ReviewWorkspace::new(ReviewRenderMode::StandaloneFullscreen, config.mouse, false)
+        };
         Self {
             pane_id,
             env_id,
@@ -268,11 +284,7 @@ impl ThreadPane {
             sidebar_width: config.sidebar_width,
             default_side_chat_width: config.side_chat_width.max(30),
             left_sidebar_overlay: None,
-            review: ReviewWorkspace::new(
-                ReviewRenderMode::StandaloneFullscreen,
-                config.mouse,
-                persist_review,
-            ),
+            review,
             state,
             mouse_enabled: config.mouse,
             in_tmux,
@@ -786,6 +798,10 @@ impl ThreadPane {
         match event {
             HubEvent::ThreadUpdated(snap) => {
                 // Incoming events never take keyboard focus.
+                let matches_review_origin = self.review.is_open()
+                    && self.review.origin.as_ref().is_some_and(|o| {
+                        o.env_id == snap.meta.env_id && o.thread_id == snap.meta.thread_id
+                    });
                 if self.matches_snapshot(&snap) {
                     self.apply_snapshot(snap);
                     self.maybe_report_focus_at_bottom(client);
@@ -803,6 +819,9 @@ impl ThreadPane {
                     self.side_chat.apply_snapshot(snap);
                     self.sync_side_request_card();
                     self.maybe_report_side_focus_at_bottom(client);
+                }
+                if matches_review_origin {
+                    self.review.trigger_change_check();
                 }
             }
             HubEvent::SwitchPaneTarget {

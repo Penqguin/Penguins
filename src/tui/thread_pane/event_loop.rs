@@ -31,6 +31,7 @@ pub fn run_thread_pane_loop_scoped(
         TerminalSession::enter(config.mouse).map_err(|e| format!("enter alt-screen: {e}"))?;
     let mut pane = ThreadPane::new(pane_id, env_id, thread_id, project_id, &config);
     pane.workspace_scope = workspace_scope;
+    pane.review.change_watch_enabled = true;
     if let Err(err) = pane.sync_initial(client.as_mut()) {
         pane.set_toast(err);
     }

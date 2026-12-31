@@ -6,11 +6,12 @@
 //! their anchored line or file.
 
 use crate::one_line;
+use crate::review::reattach::sanitize_diff_text as shared_sanitize_diff_text;
 use crate::review::{
     CapturedContent, CollapseHint, CommentAnchor, CommentAnchorSide, DiffLineKind, FileChangeKind,
     ReviewComment, ReviewFileChange, ReviewSnapshot,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiffRowKind {
@@ -86,13 +87,39 @@ pub fn file_display_name(file: &ReviewFileChange) -> String {
 }
 
 /// Builds the flat unified diff display stream for `snapshot`, respecting `collapsed_files`
-/// and interleaving local `comments` inline at their anchor targets.
+/// and interleaving local `comments` inline at their anchor targets (or visibly under file
+/// headers / unattached stale section when stale).
 pub fn build_diff_rows(
     snapshot: &ReviewSnapshot,
     collapsed_files: &BTreeSet<String>,
     comments: &[ReviewComment],
 ) -> Vec<DiffDisplayRow> {
     let mut rows = Vec::new();
+    let snapshot_paths: HashSet<&str> = snapshot.files.iter().map(|f| f.path.as_str()).collect();
+    let unattached: Vec<&ReviewComment> = comments
+        .iter()
+        .filter(|c| !snapshot_paths.contains(c.path.as_str()))
+        .collect();
+    if !unattached.is_empty() {
+        let hdr = format!(
+            "Unattached / Stale Comments ({} outside active diff — press c to edit/remove)",
+            unattached.len()
+        );
+        rows.push(DiffDisplayRow {
+            file_idx: usize::MAX,
+            path: String::new(),
+            kind: DiffRowKind::FileMeta,
+            search_text: hdr.to_ascii_lowercase(),
+            text: hdr,
+            comment_anchor: None,
+            comment_excerpt: String::new(),
+        });
+        for comment in unattached {
+            push_comment_row(&mut rows, usize::MAX, &comment.path, comment);
+        }
+        rows.push(spacer(usize::MAX, ""));
+    }
+
     for (file_idx, file) in snapshot.files.iter().enumerate() {
         let collapsed = collapsed_files.contains(&file.path);
         let display_name = file_display_name(file);
@@ -106,9 +133,9 @@ pub fn build_diff_rows(
             comment_excerpt: display_name.clone(),
         });
 
-        // Inline file-level comments right below the file header.
-        push_matching_comments(&mut rows, file_idx, &file.path, comments, |anchor| {
-            matches!(anchor, CommentAnchor::File)
+        // Inline file-level comments and any stale/unattached line comments right below the file header.
+        push_matching_comments(&mut rows, file_idx, &file.path, comments, |c| {
+            matches!(c.anchor, CommentAnchor::File) || c.stale
         });
 
         if collapsed {
@@ -118,10 +145,21 @@ pub fn build_diff_rows(
                 .as_deref()
                 .map(one_line)
                 .unwrap_or_default();
-            let text = if note.is_empty() {
-                format!("Collapsed ({reason}) — press Enter or z to expand")
+            let hidden_inline = comments
+                .iter()
+                .filter(|c| {
+                    c.path == file.path && !c.stale && !matches!(c.anchor, CommentAnchor::File)
+                })
+                .count();
+            let comment_suffix = if hidden_inline > 0 {
+                format!(" ({hidden_inline} inline comment(s))")
             } else {
-                format!("Collapsed ({reason}): {note} — press Enter or z to expand")
+                String::new()
+            };
+            let text = if note.is_empty() {
+                format!("Collapsed ({reason}){comment_suffix} — press Enter or z to expand")
+            } else {
+                format!("Collapsed ({reason}): {note}{comment_suffix} — press Enter or z to expand")
             };
             rows.push(DiffDisplayRow {
                 file_idx,
@@ -187,7 +225,7 @@ pub fn build_diff_rows(
                             line: ln,
                         })
                     });
-                let clean = sanitize_diff_text(&line.text);
+                let clean = shared_sanitize_diff_text(&line.text);
                 rows.push(DiffDisplayRow {
                     file_idx,
                     path: file.path.clone(),
@@ -203,8 +241,14 @@ pub fn build_diff_rows(
                     comment_excerpt: clean,
                 });
 
-                push_matching_comments(&mut rows, file_idx, &file.path, comments, |c_anchor| {
-                    anchor_matches_diff_line(c_anchor, line.kind, line.old_line, line.new_line)
+                push_matching_comments(&mut rows, file_idx, &file.path, comments, |c| {
+                    !c.stale
+                        && anchor_matches_diff_line(
+                            &c.anchor,
+                            line.kind,
+                            line.old_line,
+                            line.new_line,
+                        )
                 });
             }
         }
@@ -330,26 +374,59 @@ fn push_matching_comments(
     file_idx: usize,
     path: &str,
     comments: &[ReviewComment],
-    predicate: impl Fn(&CommentAnchor) -> bool,
+    predicate: impl Fn(&ReviewComment) -> bool,
 ) {
     for comment in comments {
-        if comment.path == path && predicate(&comment.anchor) {
-            let anchor_tag = format_anchor_tag(&comment.anchor);
-            let stale_tag = if comment.stale { " [STALE]" } else { "" };
-            let text = format!("[{anchor_tag}{stale_tag}] {}", one_line(&comment.body));
-            rows.push(DiffDisplayRow {
-                file_idx,
-                path: path.to_owned(),
-                kind: DiffRowKind::InlineComment {
-                    comment_id: comment.id.clone(),
-                },
-                search_text: text.to_ascii_lowercase(),
-                text,
-                comment_anchor: Some(comment.anchor.clone()),
-                comment_excerpt: comment.excerpt.clone(),
-            });
+        if comment.path == path && predicate(comment) {
+            push_comment_row(rows, file_idx, path, comment);
         }
     }
+}
+
+fn push_comment_row(
+    rows: &mut Vec<DiffDisplayRow>,
+    file_idx: usize,
+    path: &str,
+    comment: &ReviewComment,
+) {
+    let anchor_tag = format_anchor_tag(&comment.anchor);
+    let text = if comment.stale {
+        let path_prefix = if file_idx == usize::MAX {
+            format!("{} ", one_line(path))
+        } else {
+            String::new()
+        };
+        let reason = comment
+            .stale_reason
+            .as_deref()
+            .map(one_line)
+            .unwrap_or_else(|| "target changed".into());
+        let excerpt_preview = one_line(&comment.excerpt);
+        if excerpt_preview.is_empty() {
+            format!(
+                "[{path_prefix}{anchor_tag} STALE] {} ({reason})",
+                one_line(&comment.body)
+            )
+        } else {
+            format!(
+                "[{path_prefix}{anchor_tag} STALE] {} ({reason}; excerpt: \"{excerpt_preview}\")",
+                one_line(&comment.body)
+            )
+        }
+    } else {
+        format!("[{anchor_tag}] {}", one_line(&comment.body))
+    };
+    rows.push(DiffDisplayRow {
+        file_idx,
+        path: path.to_owned(),
+        kind: DiffRowKind::InlineComment {
+            comment_id: comment.id.clone(),
+        },
+        search_text: text.to_ascii_lowercase(),
+        text,
+        comment_anchor: Some(comment.anchor.clone()),
+        comment_excerpt: comment.excerpt.clone(),
+    });
 }
 
 fn anchor_matches_diff_line(
@@ -420,13 +497,7 @@ fn spacer(file_idx: usize, path: &str) -> DiffDisplayRow {
 }
 
 fn sanitize_diff_text(raw: &str) -> String {
-    raw.chars()
-        .map(|ch| match ch {
-            '\t' => ' ',
-            c if c.is_control() => '?',
-            c => c,
-        })
-        .collect()
+    shared_sanitize_diff_text(raw)
 }
 
 /// Resolves a [`CommentAnchor`] and excerpt across a range of `DiffDisplayRow` indices `[a..=b]`.
@@ -470,35 +541,57 @@ pub fn resolve_range_anchor(
     }
 
     if let (Some(&min_n), Some(&max_n)) = (new_lines.iter().min(), new_lines.iter().max()) {
-        let anchor = if min_n == max_n {
-            CommentAnchor::Line {
-                side: CommentAnchorSide::New,
-                line: min_n,
-            }
+        let (anchor, excerpt) = if min_n == max_n {
+            let excerpt = if excerpts.len() == 1 {
+                anchor_row.comment_excerpt.clone()
+            } else {
+                excerpts.join("\n")
+            };
+            (
+                CommentAnchor::Line {
+                    side: CommentAnchorSide::New,
+                    line: min_n,
+                },
+                excerpt,
+            )
         } else {
-            CommentAnchor::Range {
-                side: CommentAnchorSide::New,
-                start_line: min_n,
-                end_line: max_n,
-            }
+            (
+                CommentAnchor::Range {
+                    side: CommentAnchorSide::New,
+                    start_line: min_n,
+                    end_line: max_n,
+                },
+                excerpts.join("\n"),
+            )
         };
-        return Some((path, anchor, excerpts.join("\n")));
+        return Some((path, anchor, excerpt));
     }
 
     if let (Some(&min_o), Some(&max_o)) = (old_lines.iter().min(), old_lines.iter().max()) {
-        let anchor = if min_o == max_o {
-            CommentAnchor::Line {
-                side: CommentAnchorSide::Old,
-                line: min_o,
-            }
+        let (anchor, excerpt) = if min_o == max_o {
+            let excerpt = if excerpts.len() == 1 {
+                anchor_row.comment_excerpt.clone()
+            } else {
+                excerpts.join("\n")
+            };
+            (
+                CommentAnchor::Line {
+                    side: CommentAnchorSide::Old,
+                    line: min_o,
+                },
+                excerpt,
+            )
         } else {
-            CommentAnchor::Range {
-                side: CommentAnchorSide::Old,
-                start_line: min_o,
-                end_line: max_o,
-            }
+            (
+                CommentAnchor::Range {
+                    side: CommentAnchorSide::Old,
+                    start_line: min_o,
+                    end_line: max_o,
+                },
+                excerpts.join("\n"),
+            )
         };
-        return Some((path, anchor, excerpts.join("\n")));
+        return Some((path, anchor, excerpt));
     }
 
     Some((

@@ -37,27 +37,27 @@ impl ReviewWorkspace {
                 CommentEditorOutcome::Cancel => {
                     self.comment_editor = None;
                 }
-                CommentEditorOutcome::Save {
-                    existing_id,
-                    path,
-                    anchor,
-                    target_digest,
-                    excerpt,
-                    body,
-                } => {
-                    self.comment_editor = None;
-                    self.save_or_update_comment(
-                        existing_id,
-                        path,
-                        anchor,
-                        target_digest,
-                        excerpt,
-                        body,
-                    );
+                CommentEditorOutcome::Save(draft) => {
+                    let saved = self.save_or_update_comment(draft);
+                    if saved {
+                        self.comment_editor = None;
+                    } else if let Some(editor) = self.comment_editor.as_mut() {
+                        editor.error = Some(
+                            "Comment changed elsewhere; your draft is still open. Refresh or reconcile it before saving.".into(),
+                        );
+                    }
                 }
-                CommentEditorOutcome::Delete(id) => {
-                    self.comment_editor = None;
-                    self.delete_comment(&id);
+                CommentEditorOutcome::Delete {
+                    id,
+                    original_comment,
+                } => {
+                    if self.delete_comment(&id, original_comment.as_ref()) {
+                        self.comment_editor = None;
+                    } else if let Some(editor) = self.comment_editor.as_mut() {
+                        editor.error = Some(
+                            "Comment changed elsewhere; your editor draft is still open.".into(),
+                        );
+                    }
                 }
             }
             return ReviewAction::None;
@@ -157,6 +157,7 @@ impl ReviewWorkspace {
             KeyCode::Char('b') if !has_mod => self.open_baseline_selector(client),
             KeyCode::Char('P') if !ctrl && !alt => self.toggle_pin(client),
             KeyCode::Char('r') if !has_mod => self.refresh_active(client),
+            KeyCode::Char('X') if !ctrl && !alt => self.cleanup_active_history(),
             KeyCode::Char('f') if !has_mod => return self.trigger_fullscreen(),
             KeyCode::Esc => {
                 if let Some(sess) = self.active_session_mut()
@@ -164,9 +165,14 @@ impl ReviewWorkspace {
                 {
                     return ReviewAction::None;
                 }
+                let _ = self.flush_persistence();
                 return ReviewAction::Return { close_pane: false };
             }
             KeyCode::Char('q') if !has_mod => {
+                if let Err(err) = self.flush_persistence() {
+                    self.set_toast(format!("Save conflict/error (kept open): {err}"));
+                    return ReviewAction::None;
+                }
                 return ReviewAction::Return { close_pane: true };
             }
             _ => {}
@@ -192,6 +198,7 @@ impl ReviewWorkspace {
                         sess.focus = ReviewFocus::Navigator;
                         sess.nav_scroll = sess.nav_scroll.saturating_sub(3);
                     }
+                    self.mark_active_ui_dirty();
                 } else {
                     self.scroll_diff_viewport(-3);
                 }
@@ -203,6 +210,7 @@ impl ReviewWorkspace {
                         let max_nav = sess.snapshot.files.len().saturating_sub(1);
                         sess.nav_scroll = (sess.nav_scroll + 3).min(max_nav);
                     }
+                    self.mark_active_ui_dirty();
                 } else {
                     self.scroll_diff_viewport(3);
                 }
@@ -223,6 +231,7 @@ impl ReviewWorkspace {
                             }
                         }
                     }
+                    self.mark_active_ui_dirty();
                 } else if rect_contains(diff_inner, col, row) {
                     let rel = (row - diff_inner.y) as usize;
                     if let Some(sess) = self.active_session_mut() {
@@ -240,6 +249,7 @@ impl ReviewWorkspace {
                             }
                         }
                     }
+                    self.mark_active_ui_dirty();
                 } else {
                     let _ = client;
                 }
@@ -367,15 +377,37 @@ impl ReviewWorkspace {
     }
 
     fn jump_to_current_search_match(&mut self) {
-        let Some(sess) = self.active_session_mut() else {
-            return;
+        let (moved, no_matches) = {
+            let Some(sess) = self.active_session_mut() else {
+                return;
+            };
+            if let Some(&row_idx) = sess.search_matches.get(sess.search_match_idx) {
+                let before = (
+                    sess.focus,
+                    sess.diff_cursor,
+                    sess.diff_scroll,
+                    sess.selected_file_idx,
+                );
+                sess.focus = ReviewFocus::Diff;
+                sess.diff_cursor = row_idx;
+                sess.diff_scroll = row_idx.saturating_sub(2);
+                sess.sync_selected_file_from_cursor();
+                let after = (
+                    sess.focus,
+                    sess.diff_cursor,
+                    sess.diff_scroll,
+                    sess.selected_file_idx,
+                );
+                (before != after, false)
+            } else {
+                (false, !sess.search_query.trim().is_empty())
+            }
         };
-        if let Some(&row_idx) = sess.search_matches.get(sess.search_match_idx) {
-            sess.focus = ReviewFocus::Diff;
-            sess.diff_cursor = row_idx;
-            sess.diff_scroll = row_idx.saturating_sub(2);
-            sess.sync_selected_file_from_cursor();
-        } else if !sess.search_query.trim().is_empty() {
+        if moved {
+            self.mark_active_ui_dirty();
+        }
+        if no_matches {
+            let sess = self.active_session().expect("active session checked above");
             let q = one_line(&sess.search_query);
             self.set_toast(format!("No matches for \"{q}\""));
         }
@@ -413,6 +445,7 @@ impl ReviewWorkspace {
                 ReviewFocus::Diff => ReviewFocus::Navigator,
             };
         }
+        self.mark_active_ui_dirty();
     }
 
     fn move_cursor(&mut self, delta: isize) {
@@ -430,6 +463,7 @@ impl ReviewWorkspace {
                 sess.diff_cursor = hdr;
                 sess.diff_scroll = hdr;
             }
+            self.mark_active_ui_dirty();
             return;
         }
 
@@ -440,6 +474,7 @@ impl ReviewWorkspace {
         let next = (sess.diff_cursor as isize + delta).clamp(0, len - 1) as usize;
         sess.diff_cursor = next;
         sess.sync_selected_file_from_cursor();
+        self.mark_active_ui_dirty();
     }
 
     fn scroll_half_page(&mut self, down: bool) {
@@ -457,6 +492,7 @@ impl ReviewWorkspace {
                 sess.diff_scroll = sess.diff_scroll.saturating_sub(half as usize);
             }
         }
+        self.mark_active_ui_dirty();
     }
 
     fn scroll_diff_viewport(&mut self, delta: isize) {
@@ -477,6 +513,7 @@ impl ReviewWorkspace {
             sess.diff_cursor = (next_scroll + vp - 1).min(sess.rows.len() - 1);
         }
         sess.sync_selected_file_from_cursor();
+        self.mark_active_ui_dirty();
     }
 
     fn jump_to_edge(&mut self, end: bool) {
@@ -498,6 +535,7 @@ impl ReviewWorkspace {
                 sess.diff_cursor = hdr;
                 sess.diff_scroll = hdr;
             }
+            self.mark_active_ui_dirty();
             return;
         }
         if sess.rows.is_empty() {
@@ -511,6 +549,7 @@ impl ReviewWorkspace {
             0
         };
         sess.sync_selected_file_from_cursor();
+        self.mark_active_ui_dirty();
     }
 
     fn jump_hunk(&mut self, forward: bool) {
@@ -538,6 +577,7 @@ impl ReviewWorkspace {
             sess.diff_cursor = idx;
             sess.diff_scroll = idx.saturating_sub(2);
             sess.sync_selected_file_from_cursor();
+            self.mark_active_ui_dirty();
         } else {
             self.set_toast(if forward {
                 "At last hunk"
@@ -576,6 +616,7 @@ impl ReviewWorkspace {
             sess.diff_cursor = hdr;
             sess.diff_scroll = hdr;
         }
+        self.mark_active_ui_dirty();
     }
 
     fn toggle_collapse_or_open_diff(&mut self, focus_diff_from_nav: bool) {
@@ -596,6 +637,7 @@ impl ReviewWorkspace {
                 sess.diff_scroll = hdr;
             }
             sess.focus = ReviewFocus::Diff;
+            self.mark_active_ui_dirty();
             return;
         }
         if !sess.collapsed_files.remove(&file.path) {
@@ -608,6 +650,7 @@ impl ReviewWorkspace {
                 sess.diff_scroll = hdr;
             }
         }
+        self.mark_active_ui_dirty();
     }
 
     fn toggle_visual_selection(&mut self) {
@@ -630,6 +673,28 @@ impl ReviewWorkspace {
         let Some(sess) = self.active_session_mut() else {
             return;
         };
+
+        if sess.focus == ReviewFocus::Diff
+            && let Some(row) = sess.rows.get(sess.diff_cursor).cloned()
+            && let DiffRowKind::InlineComment { ref comment_id } = row.kind
+            && let Some(existing) = sess.comments.iter().find(|c| &c.id == comment_id).cloned()
+        {
+            let original = existing.clone();
+            self.comment_editor = Some(
+                ReviewCommentEditor::new(
+                    Some(existing.id),
+                    existing.path,
+                    existing.anchor,
+                    existing.target_digest,
+                    existing.excerpt,
+                    &existing.body,
+                )
+                .with_stale(existing.stale, existing.stale_reason)
+                .with_original_comment(Some(original)),
+            );
+            return;
+        }
+
         if sess.snapshot.files.is_empty() {
             return;
         }
@@ -660,34 +725,27 @@ impl ReviewWorkspace {
                 .iter()
                 .find(|c| c.path == file.path && matches!(c.anchor, CommentAnchor::File))
                 .cloned();
-            self.comment_editor = Some(ReviewCommentEditor::new(
-                existing.as_ref().map(|c| c.id.clone()),
-                file.path.clone(),
-                CommentAnchor::File,
-                file_version_key(file),
-                file.path.clone(),
-                existing.as_ref().map(|c| c.body.as_str()).unwrap_or(""),
-            ));
+            self.comment_editor = Some(
+                ReviewCommentEditor::new(
+                    existing.as_ref().map(|c| c.id.clone()),
+                    file.path.clone(),
+                    CommentAnchor::File,
+                    file_version_key(file),
+                    file.path.clone(),
+                    existing.as_ref().map(|c| c.body.as_str()).unwrap_or(""),
+                )
+                .with_stale(
+                    existing.as_ref().is_some_and(|c| c.stale),
+                    existing.as_ref().and_then(|c| c.stale_reason.clone()),
+                )
+                .with_original_comment(existing),
+            );
             return;
         }
 
         let Some(row) = sess.rows.get(sess.diff_cursor).cloned() else {
             return;
         };
-        if let DiffRowKind::InlineComment { ref comment_id } = row.kind
-            && let Some(existing) = sess.comments.iter().find(|c| &c.id == comment_id).cloned()
-        {
-            self.comment_editor = Some(ReviewCommentEditor::new(
-                Some(existing.id),
-                existing.path,
-                existing.anchor,
-                existing.target_digest,
-                existing.excerpt,
-                &existing.body,
-            ));
-            return;
-        }
-
         let anchor = row.comment_anchor.unwrap_or(CommentAnchor::File);
         let digest = sess
             .snapshot
@@ -697,16 +755,19 @@ impl ReviewWorkspace {
         let existing = sess
             .comments
             .iter()
-            .find(|c| c.path == row.path && c.anchor == anchor)
+            .find(|c| c.path == row.path && c.anchor == anchor && !c.stale)
             .cloned();
-        self.comment_editor = Some(ReviewCommentEditor::new(
-            existing.as_ref().map(|c| c.id.clone()),
-            row.path,
-            anchor,
-            digest,
-            row.comment_excerpt,
-            existing.as_ref().map(|c| c.body.as_str()).unwrap_or(""),
-        ));
+        self.comment_editor = Some(
+            ReviewCommentEditor::new(
+                existing.as_ref().map(|c| c.id.clone()),
+                row.path,
+                anchor,
+                digest,
+                row.comment_excerpt,
+                existing.as_ref().map(|c| c.body.as_str()).unwrap_or(""),
+            )
+            .with_original_comment(existing),
+        );
     }
 }
 

@@ -4,7 +4,7 @@
 //! Phases 2–4 (diff navigation, persistent progress outside repositories, and feedback delivery).
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 
@@ -20,6 +20,8 @@ pub enum ReviewError {
     AttributionUnavailable(String),
     /// Requested scope/baseline cannot be satisfied reliably.
     BaselineUnavailable(String),
+    /// Concurrent review state changed in a way that conflicts with this pane's edit.
+    Conflict(String),
     /// Read-only Git safety inspection or command failed.
     GitFailed(String),
     /// Local filesystem I/O error outside Git writes.
@@ -33,6 +35,7 @@ impl fmt::Display for ReviewError {
             | Self::CheckoutUnavailable(msg)
             | Self::AttributionUnavailable(msg)
             | Self::BaselineUnavailable(msg)
+            | Self::Conflict(msg)
             | Self::GitFailed(msg)
             | Self::Io(msg) => f.write_str(msg),
         }
@@ -562,6 +565,62 @@ pub struct ReviewSummary {
     pub comment_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedReviewFocus {
+    Navigator,
+    #[default]
+    Diff,
+}
+
+/// Restorable UI cursor, scroll, navigator, and scope state for an unfinished Thread review.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedReviewUiState {
+    pub scope: ReviewScope,
+    pub remembered_base: Option<String>,
+    pub fallback_turn_id: Option<String>,
+    pub selected_path: Option<String>,
+    pub selected_file_idx: usize,
+    pub collapsed_files: BTreeSet<String>,
+    pub known_paths: BTreeSet<String>,
+    pub focus: PersistedReviewFocus,
+    pub nav_scroll: usize,
+    pub diff_scroll: usize,
+    pub diff_cursor: usize,
+    pub navigator_open: Option<bool>,
+}
+
+/// Completion record for a narrower review scope (`Uncommitted` / `Turn`) that must not
+/// advance the Thread-wide baseline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NarrowCompletionRecord {
+    pub snapshot_id: String,
+    pub scope: ReviewScope,
+    pub baseline_source: BaselineSource,
+    pub baseline_label: String,
+    #[serde(default)]
+    pub head_oid: Option<String>,
+    pub action: ReviewActionKind,
+    pub completed_at_ms: u64,
+    pub file_count: usize,
+    pub comment_count: usize,
+    #[serde(default)]
+    pub viewed_files: BTreeMap<String, FileVersionDigest>,
+}
+
+/// Protected pending delivery state for Phase 4 reconciliation of uncertain feedback/requests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReviewDelivery {
+    pub action: ReviewActionKind,
+    pub snapshot_id: String,
+    pub client_message_id: String,
+    pub payload_text: String,
+    #[serde(default)]
+    pub included_comment_ids: Vec<String>,
+    pub created_at_ms: u64,
+}
+
 /// Downstream Phase 3/4 persistent review state scoped by Environment, Project, Thread, and worktree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -582,7 +641,20 @@ pub struct PersistedThreadReview {
     #[serde(default)]
     pub worktree_prefs: Option<WorktreeReviewPrefs>,
     #[serde(default)]
+    pub ui_state: Option<PersistedReviewUiState>,
+    #[serde(default)]
+    pub narrow_completions: Vec<NarrowCompletionRecord>,
+    #[serde(default)]
+    pub pending_delivery: Option<PendingReviewDelivery>,
+    /// Exact versions of comments included in `pending_delivery`, used to avoid deleting edits
+    /// made after a submission began.
+    #[serde(default)]
+    pub pending_delivery_comment_versions: BTreeMap<String, ReviewComment>,
+    #[serde(default)]
     pub history: Vec<ReviewSummary>,
+    /// Monotonic persistence revision incremented on each committed metadata mutation.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl Default for PersistedThreadReview {
@@ -604,7 +676,72 @@ impl Default for PersistedThreadReview {
             viewed_files: BTreeMap::new(),
             comments: Vec::new(),
             worktree_prefs: None,
+            ui_state: None,
+            narrow_completions: Vec::new(),
+            pending_delivery: None,
+            pending_delivery_comment_versions: BTreeMap::new(),
             history: Vec::new(),
+            revision: 0,
         }
     }
+}
+
+/// Baseline state captured when a caller loaded or last synced [`PersistedThreadReview`],
+/// enabling three-way merge across concurrent writers on the same Thread review identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewMergeBase {
+    pub revision: u64,
+    pub viewed_files: BTreeMap<String, FileVersionDigest>,
+    pub comments: Vec<ReviewComment>,
+    pub ui_state: Option<PersistedReviewUiState>,
+}
+
+impl ReviewMergeBase {
+    /// Captures a merge base from a loaded or freshly persisted [`PersistedThreadReview`].
+    pub fn from_record(record: &PersistedThreadReview) -> Self {
+        Self {
+            revision: record.revision,
+            viewed_files: record.viewed_files.clone(),
+            comments: record.comments.clone(),
+            ui_state: record.ui_state.clone(),
+        }
+    }
+}
+
+/// Loaded review record paired with its optional protected unfinished snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedThreadReview {
+    pub record: PersistedThreadReview,
+    pub unfinished_snapshot: Option<ReviewSnapshot>,
+    pub snapshot_recovery_warning: Option<String>,
+}
+
+/// Options controlling explicit bounded history cleanup (protected state is never deleted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReviewCleanupOptions {
+    pub keep_recent_history: usize,
+    pub keep_recent_narrow_completions: usize,
+    pub prune_orphan_snapshots: bool,
+}
+
+impl Default for ReviewCleanupOptions {
+    fn default() -> Self {
+        Self {
+            keep_recent_history: 0,
+            keep_recent_narrow_completions: 0,
+            prune_orphan_snapshots: true,
+        }
+    }
+}
+
+/// Summary of items removed and protected items preserved by explicit cleanup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewCleanupReport {
+    pub removed_history_entries: usize,
+    pub removed_narrow_completions: usize,
+    pub removed_orphan_snapshots: usize,
+    pub preserved_unfinished_snapshots: usize,
+    pub preserved_unresolved_comments: usize,
+    pub preserved_reviewed_baselines: usize,
+    pub preserved_pending_deliveries: usize,
 }

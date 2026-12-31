@@ -689,7 +689,7 @@ fn failed_initial_tmux_capture_recovers_on_follow_refresh_and_error_variants() {
         Some("ipc socket disconnected")
     );
 
-    // Refresh (`r`) hitting unexpected HubResponse::Ok updates active_error and keeps active_session None.
+    // Refresh (`r`) rejects an unexpected checkout response and keeps active_session None.
     client.responses.push_back(Ok(HubResponse::Ok));
     pane.workspace
         .handle_key(key(KeyCode::Char('r'), KeyModifiers::NONE), &mut client);
@@ -718,6 +718,13 @@ fn failed_initial_tmux_capture_recovers_on_follow_refresh_and_error_variants() {
         &mut client,
     );
     assert!(pane.workspace.active_session().is_some());
+    client.responses.push_back(Ok(client
+        .fallback
+        .request(HubRequest::ResolveThreadCheckout {
+            env_id: "local".into(),
+            thread_id: "t_good".into(),
+        })
+        .unwrap()));
     client
         .responses
         .push_back(Ok(HubResponse::Error("checkout removed".into())));
@@ -736,6 +743,13 @@ fn failed_initial_tmux_capture_recovers_on_follow_refresh_and_error_variants() {
     assert!(pane.workspace.active_session().is_some());
 
     // Switching back to t_good while t_good is still failing stays errored (not stale cached session).
+    client.responses.push_back(Ok(client
+        .fallback
+        .request(HubRequest::ResolveThreadCheckout {
+            env_id: "local".into(),
+            thread_id: "t_good".into(),
+        })
+        .unwrap()));
     client
         .responses
         .push_back(Ok(HubResponse::Error("still unavailable".into())));

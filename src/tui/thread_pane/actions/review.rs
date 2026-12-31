@@ -1,26 +1,41 @@
 use super::super::ThreadPane;
 use crate::protocol::{HubClient, HubRequest, HubResponse};
-use crate::review::ReviewScope;
+use crate::review::{
+    ReviewCleanupOptions, ReviewScope, cleanup_thread_review_at, default_review_store_dir,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::tui::thread_pane) enum ReviewCommandAction {
+    Open(Option<ReviewScope>),
+    Cleanup,
+}
 
 pub(in crate::tui::thread_pane) fn parse_review_command_arg(
     raw: &str,
-) -> Result<Option<ReviewScope>, String> {
+) -> Result<ReviewCommandAction, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(ReviewCommandAction::Open(None));
     }
     let mut parts = trimmed.split_whitespace();
     let head = parts.next().unwrap_or_default().to_ascii_lowercase();
     let rest: Vec<&str> = parts.collect();
     match head.as_str() {
-        "auto" if rest.is_empty() => Ok(Some(ReviewScope::Auto)),
-        "uncommitted" if rest.is_empty() => Ok(Some(ReviewScope::Uncommitted)),
-        "since-review" | "since_review" if rest.is_empty() => Ok(Some(ReviewScope::SinceReview)),
-        "branch" if rest.is_empty() => Ok(Some(ReviewScope::Branch { base_ref: None })),
-        "branch" if rest.len() == 1 => Ok(Some(ReviewScope::Branch {
+        "auto" if rest.is_empty() => Ok(ReviewCommandAction::Open(Some(ReviewScope::Auto))),
+        "uncommitted" if rest.is_empty() => {
+            Ok(ReviewCommandAction::Open(Some(ReviewScope::Uncommitted)))
+        }
+        "since-review" | "since_review" if rest.is_empty() => {
+            Ok(ReviewCommandAction::Open(Some(ReviewScope::SinceReview)))
+        }
+        "branch" if rest.is_empty() => Ok(ReviewCommandAction::Open(Some(ReviewScope::Branch {
+            base_ref: None,
+        }))),
+        "branch" if rest.len() == 1 => Ok(ReviewCommandAction::Open(Some(ReviewScope::Branch {
             base_ref: Some(rest[0].to_owned()),
-        })),
-        _ => Err("Usage: /review [auto|branch <ref>|uncommitted|since-review]".into()),
+        }))),
+        "cleanup" if rest.is_empty() => Ok(ReviewCommandAction::Cleanup),
+        _ => Err("Usage: /review [auto|branch <ref>|uncommitted|since-review|cleanup]".into()),
     }
 }
 
@@ -30,14 +45,66 @@ impl ThreadPane {
         argument: &str,
         client: &mut dyn HubClient,
     ) -> Result<(), String> {
-        let scope = match parse_review_command_arg(argument) {
-            Ok(s) => s,
+        match parse_review_command_arg(argument) {
+            Ok(ReviewCommandAction::Open(scope)) => {
+                self.open_review_entrypoint(scope, None, client)
+            }
+            Ok(ReviewCommandAction::Cleanup) => {
+                self.cleanup_review_history(client);
+                Ok(())
+            }
             Err(err) => {
                 self.set_toast(err);
-                return Ok(());
+                Ok(())
             }
+        }
+    }
+
+    pub(in crate::tui::thread_pane) fn cleanup_review_history(
+        &mut self,
+        client: &mut dyn HubClient,
+    ) {
+        let Some(tid) = self.thread_id.clone() else {
+            self.set_toast("Select a Thread before cleaning up review history.");
+            return;
         };
-        self.open_review_entrypoint(scope, None, client)
+        let Some(store_dir) = self
+            .review
+            .store_dir
+            .clone()
+            .or_else(default_review_store_dir)
+        else {
+            self.set_toast("No review storage directory is configured.");
+            return;
+        };
+        match client.request(HubRequest::ResolveThreadCheckout {
+            env_id: self.env_id.clone(),
+            thread_id: tid.clone(),
+        }) {
+            Ok(HubResponse::ThreadCheckout(checkout)) => {
+                match cleanup_thread_review_at(
+                    &store_dir,
+                    &self.env_id,
+                    &checkout.project_id,
+                    &tid,
+                    &checkout.worktree,
+                    ReviewCleanupOptions::default(),
+                ) {
+                    Ok(report) => self.set_toast(format!(
+                        "Cleaned {} history, {} narrow, {} orphan snapshots (preserved {} unfinished, {} comments, {} baseline)",
+                        report.removed_history_entries,
+                        report.removed_narrow_completions,
+                        report.removed_orphan_snapshots,
+                        report.preserved_unfinished_snapshots,
+                        report.preserved_unresolved_comments,
+                        report.preserved_reviewed_baselines,
+                    )),
+                    Err(err) => self.set_toast(format!("Review cleanup failed: {err}")),
+                }
+            }
+            Ok(HubResponse::Error(err)) | Err(err) => self.set_toast(err),
+            Ok(_) => self.set_toast("Unexpected Hub response resolving Thread checkout."),
+        }
     }
 
     pub fn open_review_entrypoint(

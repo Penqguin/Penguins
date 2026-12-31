@@ -192,6 +192,7 @@ impl ThreadPane {
     }
 
     pub(super) fn flush_debounced_save_if_due(&mut self) {
+        self.review.tick_background();
         if let Some(deadline) = self.pending_save_flush_at
             && Instant::now() >= deadline
         {
@@ -205,7 +206,8 @@ impl ThreadPane {
     pub fn flush_workspace_state(&mut self) -> Result<(), String> {
         self.pending_save_flush_at = None;
         self.stage_workspace_state();
-        self.save_default_updating_baselines()
+        self.save_default_updating_baselines()?;
+        self.review.flush_persistence()
     }
 
     pub(super) fn flush_workspace_state_toasted(&mut self) {

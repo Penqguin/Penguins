@@ -1,11 +1,12 @@
 //! Dedicated tmux review pane wrapper and alt-screen event loop (`penguins __review`).
 
-use super::{ReviewAction, ReviewRenderMode, ReviewWorkspace};
+use super::{PendingReviewRequest, ReviewAction, ReviewRenderMode, ReviewTarget, ReviewWorkspace};
 use crate::config::Config;
 use crate::protocol::{HubClient, HubEvent, HubRequest, HubResponse};
 use crate::review::ReviewScope;
 use crate::tui::TerminalSession;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Dedicated tmux review pane wrapper (`penguins __review`).
@@ -30,6 +31,11 @@ impl ReviewPane {
         }
     }
 
+    pub fn with_store_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.workspace = self.workspace.with_store_dir(dir);
+        self
+    }
+
     pub fn sync_initial(
         &mut self,
         env_id: &str,
@@ -38,6 +44,32 @@ impl ReviewPane {
         client: &mut dyn HubClient,
     ) -> Result<(), String> {
         self.sync_initial_target(env_id, thread_id, scope, None, client)
+    }
+
+    fn record_sync_error(
+        &mut self,
+        env_id: &str,
+        thread_id: Option<&str>,
+        scope: Option<ReviewScope>,
+        fallback_turn_id: Option<String>,
+        err: &str,
+    ) {
+        if let Some(tid) = thread_id {
+            self.workspace.record_open_error(
+                ReviewTarget {
+                    env_id: env_id.to_owned(),
+                    thread_id: tid.to_owned(),
+                },
+                PendingReviewRequest {
+                    scope: scope.unwrap_or_default(),
+                    remembered_base: None,
+                    fallback_turn_id,
+                },
+                err.to_owned(),
+            );
+        } else {
+            self.workspace.set_toast(err.to_owned());
+        }
     }
 
     fn sync_initial_target(
@@ -49,16 +81,50 @@ impl ReviewPane {
         client: &mut dyn HubClient,
     ) -> Result<(), String> {
         if let Some(ref tp) = self.tmux_pane_id {
-            let _ = client.request(HubRequest::BindClientWindow {
+            match client.request(HubRequest::BindClientWindow {
                 window_id: None,
                 tmux_pane_id: Some(tp.clone()),
-            });
+            }) {
+                Ok(HubResponse::Ok) => {}
+                Ok(HubResponse::Error(err)) => {
+                    let msg = format!("Failed binding review pane window: {err}");
+                    self.record_sync_error(env_id, thread_id, scope, fallback_turn_id, &msg);
+                    return Err(msg);
+                }
+                Ok(_) => {
+                    let msg = "Unexpected Hub response binding review pane window.".to_owned();
+                    self.record_sync_error(env_id, thread_id, scope, fallback_turn_id, &msg);
+                    return Err(msg);
+                }
+                Err(err) => {
+                    let msg = format!("Failed binding review pane window: {err}");
+                    self.record_sync_error(env_id, thread_id, scope, fallback_turn_id, &msg);
+                    return Err(msg);
+                }
+            }
         }
-        let _ = client.request(HubRequest::SubscribeReview {
+        match client.request(HubRequest::SubscribeReview {
             pane_id: self.pane_id.clone(),
             env_id: env_id.to_owned(),
             thread_id: thread_id.map(str::to_owned),
-        })?;
+        }) {
+            Ok(HubResponse::Ok) => {}
+            Ok(HubResponse::Error(err)) => {
+                let msg = format!("Failed subscribing review pane: {err}");
+                self.record_sync_error(env_id, thread_id, scope, fallback_turn_id, &msg);
+                return Err(msg);
+            }
+            Ok(_) => {
+                let msg = "Unexpected Hub response subscribing review pane.".to_owned();
+                self.record_sync_error(env_id, thread_id, scope, fallback_turn_id, &msg);
+                return Err(msg);
+            }
+            Err(err) => {
+                let msg = format!("Failed subscribing review pane: {err}");
+                self.record_sync_error(env_id, thread_id, scope, fallback_turn_id, &msg);
+                return Err(msg);
+            }
+        }
         if let Some(tid) = thread_id {
             let _ = self
                 .workspace
@@ -113,6 +179,12 @@ impl ReviewPane {
                 }
             }
             ReviewAction::Return { close_pane } => {
+                if let Err(err) = self.workspace.flush_persistence() {
+                    self.workspace.set_toast(err);
+                    if close_pane {
+                        return;
+                    }
+                }
                 match client.request(HubRequest::ReturnFromReview {
                     window_id: None,
                     tmux_pane_id: self.tmux_pane_id.clone(),
@@ -145,6 +217,10 @@ pub fn run_review_pane_loop(
     let mut session =
         TerminalSession::enter(config.mouse).map_err(|e| format!("enter alt-screen: {e}"))?;
     let mut pane = ReviewPane::new(pane_id, &config);
+    pane.workspace = pane
+        .workspace
+        .with_default_persistence()
+        .with_change_watch(true);
     if let Err(err) = pane.sync_initial_target(
         &env_id,
         thread_id.as_deref(),
@@ -157,8 +233,15 @@ pub fn run_review_pane_loop(
 
     loop {
         if pane.should_quit {
-            return Ok(());
+            if let Err(err) = pane.workspace.flush_persistence() {
+                pane.should_quit = false;
+                pane.workspace
+                    .set_toast(format!("Save failed (kept open): {err}"));
+            } else {
+                return Ok(());
+            }
         }
+        pane.workspace.tick_background();
         session
             .terminal
             .draw(|frame| pane.workspace.render(frame, frame.area()))
@@ -167,9 +250,21 @@ pub fn run_review_pane_loop(
         loop {
             match client.poll_event(Duration::from_millis(0)) {
                 Ok(Some(ev)) => {
+                    let is_shutdown = matches!(ev, HubEvent::Shutdown);
                     pane.apply_hub_event(ev, client.as_mut());
                     if pane.should_quit {
-                        return Ok(());
+                        if let Err(err) = pane.workspace.flush_persistence() {
+                            if is_shutdown {
+                                return Err(format!(
+                                    "Failed to save review state on shutdown: {err}"
+                                ));
+                            }
+                            pane.should_quit = false;
+                            pane.workspace
+                                .set_toast(format!("Save failed (kept open): {err}"));
+                        } else {
+                            return Ok(());
+                        }
                     }
                 }
                 Ok(None) => break,
@@ -196,7 +291,16 @@ pub fn run_review_pane_loop(
             }
         } else {
             match client.poll_event(Duration::from_millis(10)) {
-                Ok(Some(ev)) => pane.apply_hub_event(ev, client.as_mut()),
+                Ok(Some(ev)) => {
+                    let is_shutdown = matches!(ev, HubEvent::Shutdown);
+                    pane.apply_hub_event(ev, client.as_mut());
+                    if is_shutdown && pane.should_quit {
+                        if let Err(err) = pane.workspace.flush_persistence() {
+                            return Err(format!("Failed to save review state on shutdown: {err}"));
+                        }
+                        return Ok(());
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => {
                     pane.workspace

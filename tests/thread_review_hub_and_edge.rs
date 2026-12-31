@@ -474,6 +474,7 @@ fn hub_server_standalone_parity_remote_refusal_and_downstream_serde() {
             file_count: hub_snap.files.len(),
             comment_count: 1,
         }],
+        ..PersistedThreadReview::default()
     };
     let encoded = serde_json::to_string(&persisted).unwrap();
     let decoded: PersistedThreadReview = serde_json::from_str(&encoded).unwrap();

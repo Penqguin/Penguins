@@ -68,6 +68,7 @@ pub fn run_standalone(
     let mut pane = ThreadPane::new("standalone".into(), env_id, thread_id, project_id, &config);
     pane.standalone_mode = true;
     pane.workspace_scope = Some(scope.to_owned());
+    pane.review.change_watch_enabled = true;
     if let Some(proj) = chosen_project {
         pane.project_root = proj.workspace_root.clone();
     } else if let Some(root) = project_root {

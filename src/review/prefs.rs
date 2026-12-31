@@ -5,6 +5,9 @@
 //! Concurrent readers/writers coordinate via an advisory `.lock` file and private `0600` atomic
 //! renames, matching [`crate::state::WorkspaceState`].
 
+use crate::review::fs_util::{
+    ensure_outside_git_dir, validate_worktree_identity, with_file_lock, write_private_atomic_bytes,
+};
 use crate::review::git_ro::validate_git_ref;
 use crate::review::hash::sha256_hex;
 use crate::review::types::{
@@ -12,10 +15,9 @@ use crate::review::types::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PREFS_PATH_ENV: &str = "PENGUINS_REVIEW_PREFS_PATH";
 
@@ -170,7 +172,7 @@ pub fn save_manual_base_at(
     validate_git_ref(trimmed)?;
     ensure_outside_git_dir(path, worktree)?;
 
-    with_prefs_lock(path, |locked_path| {
+    with_file_lock(path, |locked_path| {
         let mut store = read_prefs_file(locked_path)?;
         let key = worktree_storage_key(worktree);
         let preferred_scope = store
@@ -204,7 +206,7 @@ pub fn clear_manual_base_at(path: &Path, worktree: &WorktreeIdentity) -> Result<
         return Ok(());
     }
     ensure_outside_git_dir(path, worktree)?;
-    with_prefs_lock(path, |locked_path| {
+    with_file_lock(path, |locked_path| {
         let mut store = read_prefs_file(locked_path)?;
         let key = worktree_storage_key(worktree);
         let remove_entry = match store.worktrees.get_mut(&key) {
@@ -229,7 +231,7 @@ pub fn save_preferred_scope_at(
 ) -> Result<(), ReviewError> {
     validate_worktree_identity(worktree)?;
     ensure_outside_git_dir(path, worktree)?;
-    with_prefs_lock(path, |locked_path| {
+    with_file_lock(path, |locked_path| {
         let mut store = read_prefs_file(locked_path)?;
         let key = worktree_storage_key(worktree);
         let remembered_base = store
@@ -282,7 +284,7 @@ pub fn save_review_layout_prefs_at(
 ) -> Result<(), ReviewError> {
     let mut normalized = layout.clone();
     normalized.navigator_width = normalized.navigator_width.clamp(20, 60);
-    with_prefs_lock(path, |locked_path| {
+    with_file_lock(path, |locked_path| {
         let mut store = read_prefs_file(locked_path)?;
         if store.layout != normalized {
             store.layout = normalized;
@@ -290,57 +292,6 @@ pub fn save_review_layout_prefs_at(
         }
         Ok(())
     })
-}
-
-fn validate_worktree_identity(worktree: &WorktreeIdentity) -> Result<(), ReviewError> {
-    if worktree.checkout_path.as_os_str().is_empty()
-        || worktree.git_dir.as_os_str().is_empty()
-        || worktree.git_common_dir.as_os_str().is_empty()
-        || worktree.worktree_key.trim().is_empty()
-    {
-        return Err(ReviewError::CheckoutUnavailable(
-            "Worktree identity is incomplete; cannot scope review preferences.".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn ensure_outside_git_dir(path: &Path, worktree: &WorktreeIdentity) -> Result<(), ReviewError> {
-    let resolved = canonicalize_deepest_ancestor(path);
-    for forbidden in [
-        &worktree.checkout_path,
-        &worktree.git_dir,
-        &worktree.git_common_dir,
-    ] {
-        if resolved.starts_with(forbidden) || path.starts_with(forbidden) {
-            return Err(ReviewError::Io(format!(
-                "Refusing to store review preferences inside repository path `{}`.",
-                forbidden.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn canonicalize_deepest_ancestor(path: &Path) -> PathBuf {
-    let mut tail = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(canon) = fs::canonicalize(cur) {
-            let mut full = canon;
-            for seg in tail.into_iter().rev() {
-                full.push(seg);
-            }
-            return full;
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
-                tail.push(name.to_os_string());
-                cur = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
 }
 
 fn read_prefs_file(path: &Path) -> Result<PersistedReviewPrefs, ReviewError> {
@@ -373,121 +324,8 @@ fn read_prefs_file(path: &Path) -> Result<PersistedReviewPrefs, ReviewError> {
     Ok(parsed)
 }
 
-fn ensure_parent_dir(path: &Path) -> Result<(), ReviewError> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        if !parent.exists() {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder.create(parent).map_err(|e| {
-                ReviewError::Io(format!(
-                    "Failed creating review prefs directory `{}`: {e}",
-                    parent.display()
-                ))
-            })?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(parent).map_err(|e| {
-            ReviewError::Io(format!(
-                "Failed creating review prefs directory `{}`: {e}",
-                parent.display()
-            ))
-        })?;
-    }
-    Ok(())
-}
-
-fn with_prefs_lock<T>(
-    path: &Path,
-    op: impl FnOnce(&Path) -> Result<T, ReviewError>,
-) -> Result<T, ReviewError> {
-    ensure_parent_dir(path)?;
-    let lock_path = path.with_extension("lock");
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let lock_file = opts.open(&lock_path).map_err(|e| {
-        ReviewError::Io(format!(
-            "Failed opening review prefs lock `{}`: {e}",
-            lock_path.display()
-        ))
-    })?;
-    lock_file.lock().map_err(|e| {
-        ReviewError::Io(format!(
-            "Failed locking review prefs `{}`: {e}",
-            lock_path.display()
-        ))
-    })?;
-    let res = op(path);
-    let _ = lock_file.unlock();
-    res
-}
-
 fn write_private_atomic(path: &Path, store: &PersistedReviewPrefs) -> Result<(), ReviewError> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let encoded = serde_json::to_vec_pretty(store)
         .map_err(|e| ReviewError::Io(format!("Failed serializing review prefs: {e}")))?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let mut attempt = 0u64;
-    let (tmp_path, mut tmp_file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_extension(format!(
-            "tmp-{}-{}-{seq}-{attempt}",
-            std::process::id(),
-            nanos
-        ));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 32 => {
-                attempt += 1;
-            }
-            Err(e) => {
-                return Err(ReviewError::Io(format!(
-                    "Failed creating temp review prefs `{}`: {e}",
-                    candidate.display()
-                )));
-            }
-        }
-    };
-    let write_res = tmp_file
-        .write_all(&encoded)
-        .and_then(|()| tmp_file.sync_all());
-    drop(tmp_file);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(ReviewError::Io(format!(
-            "Failed writing temp review prefs `{}`: {e}",
-            tmp_path.display()
-        )));
-    }
-    fs::rename(&tmp_path, path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        ReviewError::Io(format!(
-            "Failed committing review prefs `{}`: {e}",
-            path.display()
-        ))
-    })
+    write_private_atomic_bytes(path, &encoded)
 }
