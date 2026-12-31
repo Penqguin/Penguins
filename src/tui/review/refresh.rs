@@ -6,6 +6,17 @@ impl ReviewWorkspace {
             return;
         };
         let key = (origin.env_id.clone(), origin.thread_id.clone());
+        if self
+            .sessions
+            .get(&key)
+            .is_some_and(|s| s.pending_delivery.is_some())
+        {
+            self.set_toast(
+                "Snapshot locked while delivery is pending — checking reconciliation (Ctrl+R).",
+            );
+            let _ = self.reconcile_active_pending(client);
+            return;
+        }
         let resolved_checkout =
             match resolve_review_checkout(client, &origin.env_id, &origin.thread_id) {
                 Ok(checkout) => checkout,

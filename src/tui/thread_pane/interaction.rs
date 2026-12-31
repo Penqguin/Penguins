@@ -51,10 +51,15 @@ impl ThreadPane {
 
     pub fn handle_key(&mut self, key: KeyEvent, client: &mut dyn HubClient) -> Result<(), String> {
         if self.review.is_open() {
-            if matches!(
-                self.review.handle_key(key, client),
-                crate::tui::review::ReviewAction::Return { .. }
-            ) {
+            let action = self.review.handle_key(key, client);
+            if matches!(action, crate::tui::review::ReviewAction::Return { .. }) {
+                if matches!(
+                    action,
+                    crate::tui::review::ReviewAction::Return { close_pane: true }
+                ) && let Some(msg) = self.review.toast().map(str::to_owned)
+                {
+                    self.set_toast(msg);
+                }
                 self.review.open = false;
             }
             return Ok(());

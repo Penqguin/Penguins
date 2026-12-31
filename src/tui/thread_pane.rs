@@ -798,6 +798,17 @@ impl ThreadPane {
         match event {
             HubEvent::ThreadUpdated(snap) => {
                 // Incoming events never take keyboard focus.
+                let reconciled = self.review.reconcile_pending_from_thread_snapshot(&snap);
+                if matches!(
+                    reconciled,
+                    crate::tui::review::ReviewAction::Return { close_pane: true }
+                ) && self.review.is_open()
+                {
+                    if let Some(msg) = self.review.toast().map(str::to_owned) {
+                        self.set_toast(msg);
+                    }
+                    self.review.open = false;
+                }
                 let matches_review_origin = self.review.is_open()
                     && self.review.origin.as_ref().is_some_and(|o| {
                         o.env_id == snap.meta.env_id && o.thread_id == snap.meta.thread_id

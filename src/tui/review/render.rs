@@ -45,13 +45,27 @@ impl ReviewWorkspace {
 
         if let Some(err) = self.errors.get(&key).cloned() {
             self.render_error_panel(frame, area, &origin.env_id, &origin.thread_id, &err);
+            if self.help_open {
+                render_review_help(area, frame, self.theme);
+            } else if let Some(ref preview) = self.review_preview {
+                preview.render(area, frame, self.theme);
+            }
             return;
         }
         if !self.sessions.contains_key(&key) {
-            frame.render_widget(
-                Paragraph::new("Loading review snapshot...").style(self.theme.dim()),
-                area,
-            );
+            let msg = self
+                .toast()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "Loading review snapshot...".to_owned());
+            let style = if self.toast().is_some() {
+                self.theme.accent_bold()
+            } else {
+                self.theme.dim()
+            };
+            frame.render_widget(Paragraph::new(msg).style(style), area);
+            if let Some(ref preview) = self.review_preview {
+                preview.render(area, frame, self.theme);
+            }
             return;
         }
 
@@ -189,10 +203,11 @@ impl ReviewWorkspace {
             "\\ show files"
         };
         let hint_text = if area.width < 92 {
-            "j/k · n/p hunk · ]/[ file · Space/m view · v/c comment · b base · P pin · f full · ? help · Esc back".to_owned()
+            "j/k · Space/m view · v/c comment · s send · R req · M done · a reattach · ? help · Esc"
+                .to_owned()
         } else {
             format!(
-                "j/k line · Ctrl+d/u half · n/p hunk · ]/[ file · Tab focus · {nav_hint} · Space/m viewed · v/c comment · b base · P pin · r refresh · ? help · Esc back"
+                "j/k · n/p hunk · ]/[ file · Tab focus · {nav_hint} · Space/m view · v/c comment · s send · R req-chg · M mark-rev · b base · P pin · ? help"
             )
         };
         frame.render_widget(
@@ -203,6 +218,8 @@ impl ReviewWorkspace {
 
         if self.help_open {
             render_review_help(area, frame, self.theme);
+        } else if let Some(ref preview) = self.review_preview {
+            preview.render(area, frame, self.theme);
         } else if let Some(ref menu) = self.baseline_menu {
             menu.render(area, frame, self.theme);
         } else if let Some(ref editor) = self.comment_editor {
@@ -296,6 +313,28 @@ impl ReviewWorkspace {
     fn build_warning_lines(&self, sess: &ThreadReviewSession, width: usize) -> Vec<Line<'static>> {
         let snap = &sess.snapshot;
         let mut raw_lines = Vec::new();
+
+        if let Some(ref pending) = sess.pending_delivery {
+            let short_id = super::format::short_snapshot_id(&pending.client_message_id);
+            let snap_short = super::format::short_snapshot_id(&pending.snapshot_id);
+            let label = super::format::action_label(pending.action);
+            raw_lines.push(Line::styled(
+                format!(
+                    "! DELIVERY PENDING ({label}, msg:{short_id}, snap:{snap_short}) — no auto-resend; Ctrl+R reconciles · Alt+D dismisses"
+                ),
+                self.theme.warning_bold(),
+            ));
+        }
+
+        if let Some(ref reattach) = self.reattach_target
+            && reattach.env_id == snap.checkout.env_id
+            && reattach.thread_id == snap.checkout.thread_id
+        {
+            raw_lines.push(Line::styled(
+                "! REATTACH STALE COMMENT — select target line/range (v) or file, press Enter/c to reattach · Esc cancels",
+                self.theme.accent_bold(),
+            ));
+        }
 
         if let Some(ref notice) = sess.newer_changes {
             raw_lines.push(Line::styled(

@@ -3,9 +3,9 @@
 use super::ReviewFocus;
 use super::diff_view::{DiffDisplayRow, DiffRowKind, build_diff_rows};
 use crate::review::{
-    CollapseHint, FileVersionDigest, NewerChangesNotice, PersistedThreadReview, ReviewComment,
-    ReviewMergeBase, ReviewScope, ReviewSnapshot, ReviewWatchTarget, ReviewedBaseline,
-    reattach_comments, sync_viewed_files_with_snapshot,
+    CollapseHint, FileVersionDigest, NewerChangesNotice, PendingReviewDelivery,
+    PersistedThreadReview, ReviewComment, ReviewMergeBase, ReviewScope, ReviewSnapshot,
+    ReviewWatchTarget, ReviewedBaseline, reattach_comments, sync_viewed_files_with_snapshot,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ pub struct ThreadReviewSession {
     pub viewed_files: BTreeMap<String, Option<FileVersionDigest>>,
     pub persisted_viewed_files: BTreeMap<String, FileVersionDigest>,
     pub comments: Vec<ReviewComment>,
+    pub pending_delivery: Option<PendingReviewDelivery>,
     pub reviewed_baseline: Option<ReviewedBaseline>,
     pub newer_changes: Option<NewerChangesNotice>,
     pub persistence_warning: Option<String>,
@@ -72,6 +73,7 @@ impl ThreadReviewSession {
             viewed_files: BTreeMap::new(),
             persisted_viewed_files: BTreeMap::new(),
             comments,
+            pending_delivery: None,
             reviewed_baseline: None,
             newer_changes: None,
             persistence_warning: None,
@@ -92,6 +94,7 @@ impl ThreadReviewSession {
 
     pub fn init_from_persisted_record(&mut self, record: PersistedThreadReview) {
         self.merge_base = ReviewMergeBase::from_record(&record);
+        self.pending_delivery = record.pending_delivery;
         self.reviewed_baseline = record.reviewed_baseline;
         self.persisted_viewed_files = record.viewed_files;
         self.viewed_files =
@@ -169,6 +172,7 @@ impl ThreadReviewSession {
     /// (including comments, viewed progress, or collapsed files merged from concurrent panes).
     pub fn apply_persisted_sync(&mut self, saved: &PersistedThreadReview) {
         self.merge_base = ReviewMergeBase::from_record(saved);
+        self.pending_delivery = saved.pending_delivery.clone();
         self.reviewed_baseline = saved.reviewed_baseline.clone();
 
         let comments_changed = self.comments != saved.comments;

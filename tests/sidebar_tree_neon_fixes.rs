@@ -788,6 +788,7 @@ fn sidebar_and_overlay_guard_plain_letters_against_modified_keys() {
 [shortcuts]
 tree = "Alt+Y"
 sidebar = "Alt+S"
+review = "Alt+R"
 new_side_chat = "Alt+M"
 "#,
     )

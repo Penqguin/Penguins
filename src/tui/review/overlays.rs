@@ -243,6 +243,11 @@ pub enum CommentEditorOutcome {
     Continue,
     Cancel,
     Save(ReviewCommentDraft),
+    SaveAndSend(ReviewCommentDraft),
+    Reattach {
+        id: String,
+        original_comment: Option<ReviewComment>,
+    },
     Delete {
         id: String,
         original_comment: Option<ReviewComment>,
@@ -339,6 +344,33 @@ impl ReviewCommentEditor {
                 self.input.insert_newline();
                 self.error = None;
                 CommentEditorOutcome::Continue
+            }
+            KeyCode::Char('s') if alt => {
+                let body = self.input.lines().join("\n").trim().to_owned();
+                if body.is_empty() {
+                    self.error = Some("Comment cannot be empty (Esc to cancel).".into());
+                    CommentEditorOutcome::Continue
+                } else {
+                    CommentEditorOutcome::SaveAndSend(ReviewCommentDraft {
+                        existing_id: self.existing_id.clone(),
+                        original_comment: self.original_comment.clone(),
+                        path: self.path.clone(),
+                        anchor: self.anchor.clone(),
+                        target_digest: self.target_digest.clone(),
+                        excerpt: self.excerpt.clone(),
+                        body,
+                    })
+                }
+            }
+            KeyCode::Char('a') if alt && self.stale => {
+                if let Some(id) = &self.existing_id {
+                    CommentEditorOutcome::Reattach {
+                        id: id.clone(),
+                        original_comment: self.original_comment.clone(),
+                    }
+                } else {
+                    CommentEditorOutcome::Continue
+                }
             }
             KeyCode::Enter | KeyCode::Char('s') if key.code == KeyCode::Enter || ctrl => {
                 let body = self.input.lines().join("\n").trim().to_owned();
@@ -443,10 +475,12 @@ impl ReviewCommentEditor {
         let hint = self
             .error
             .as_deref()
-            .unwrap_or(if self.existing_id.is_some() {
-                "Enter/Ctrl+S save · Shift+Enter newline · Ctrl+D delete · Esc cancel"
+            .unwrap_or(if self.existing_id.is_some() && self.stale {
+                "Enter/Ctrl+S save · Alt+S send now · Alt+A reattach · Ctrl+D discard · Esc cancel"
+            } else if self.existing_id.is_some() {
+                "Enter/Ctrl+S save · Alt+S send now · Shift+Enter newline · Ctrl+D delete · Esc cancel"
             } else {
-                "Enter/Ctrl+S save local comment · Shift+Enter newline · Esc cancel"
+                "Enter/Ctrl+S save to batch · Alt+S send now · Shift+Enter newline · Esc cancel"
             });
         let style = if self.error.is_some() {
             theme.error()
@@ -487,7 +521,14 @@ pub fn render_review_help(area: Rect, frame: &mut Frame<'_>, theme: Theme) {
         Line::styled("Review & State", theme.bold()),
         Line::raw("  Space                  Toggle current file viewed"),
         Line::raw("  m                      Mark viewed and advance to next unviewed file"),
-        Line::raw("  v / c                  Select line range / add or edit local comment"),
+        Line::raw(
+            "  v / c                  Select line range / add or edit comment (Alt+S send now)",
+        ),
+        Line::raw("  a / D                  Reattach stale comment / discard selected comment"),
+        Line::raw(
+            "  s / R / M              Preview Send feedback / Request changes / Mark reviewed",
+        ),
+        Line::raw("  Ctrl+R / Alt+D         Reconcile pending delivery / dismiss (checks first)"),
         Line::raw("  b                      Baseline & scope selector"),
         Line::raw("  P                      Pin / unpin originating Thread"),
         Line::raw("  f / r                  Toggle fullscreen (tmux) / refresh snapshot"),

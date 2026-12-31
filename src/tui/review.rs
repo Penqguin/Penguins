@@ -5,11 +5,14 @@
 //! - the `--no-tmux` standalone fullscreen overlay inside [`crate::tui::thread_pane::ThreadPane`]
 
 mod actions;
+mod delivery;
 mod diff_view;
+mod format;
 mod input;
 mod overlays;
 mod pane;
 mod persistence;
+mod preview;
 mod refresh;
 mod render;
 mod session;
@@ -32,10 +35,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use delivery::ReattachCommentTarget;
 pub use diff_view::{
     DiffRowKind, change_badge, collapse_reason_label, file_display_name, format_anchor_tag,
 };
 pub use pane::{ReviewPane, run_review_pane_loop};
+pub use preview::{PreviewFocus, ReviewPreviewState};
 pub use session::ThreadReviewSession;
 
 const TOAST_TTL: Duration = Duration::from_secs(3);
@@ -120,6 +125,9 @@ pub struct ReviewWorkspace {
     pub help_open: bool,
     pub baseline_menu: Option<BaselineSelectorState>,
     pub comment_editor: Option<ReviewCommentEditor>,
+    pub review_preview: Option<ReviewPreviewState>,
+    pub reattach_target: Option<ReattachCommentTarget>,
+    preview_drafts: HashMap<(String, String, String), preview::CachedPreviewDraft>,
     pub pending_g: bool,
 
     status_toast: Option<(String, Instant)>,
@@ -169,6 +177,9 @@ impl ReviewWorkspace {
             help_open: false,
             baseline_menu: None,
             comment_editor: None,
+            review_preview: None,
+            reattach_target: None,
+            preview_drafts: HashMap::new(),
             pending_g: false,
             status_toast: None,
             last_area: Rect::default(),
@@ -233,7 +244,21 @@ impl ReviewWorkspace {
         self.help_open = false;
         self.baseline_menu = None;
         self.comment_editor = None;
+        self.reattach_target = None;
         self.pending_g = false;
+    }
+
+    fn note_preview_focus_change(&mut self, env_id: &str, thread_id: &str) {
+        if let Some(ref mut preview) = self.review_preview {
+            if preview.env_id != env_id || preview.thread_id != thread_id {
+                preview.focus_changed_notice = Some(format!(
+                    "Focus moved to {thread_id} — preview stays bound to originating Thread {}.",
+                    preview.thread_id
+                ));
+            } else {
+                preview.focus_changed_notice = None;
+            }
+        }
     }
 
     fn reopen_pinned_origin(&mut self, origin: &ReviewTarget, client: &mut dyn HubClient) {
@@ -349,6 +374,7 @@ impl ReviewWorkspace {
             return Err(err);
         }
         self.follow_target = Some(target.clone());
+        self.note_preview_focus_change(env_id, thread_id);
 
         // Restore existing per-Thread session when no explicit scope override was requested
         // and the session is not currently in an errored state. If the in-memory session is
@@ -423,6 +449,12 @@ impl ReviewWorkspace {
                 if self.change_watch_enabled {
                     self.trigger_change_check();
                 }
+                if self
+                    .active_session()
+                    .is_some_and(|s| s.pending_delivery.is_some())
+                {
+                    let _ = self.reconcile_active_pending(client);
+                }
                 return Ok(true);
             }
         }
@@ -485,6 +517,12 @@ impl ReviewWorkspace {
             }
             if self.change_watch_enabled {
                 self.trigger_change_check();
+            }
+            if self
+                .active_session()
+                .is_some_and(|s| s.pending_delivery.is_some())
+            {
+                let _ = self.reconcile_active_pending(client);
             }
             return Ok(true);
         }
@@ -670,6 +708,7 @@ impl ReviewWorkspace {
             thread_id: thread_id.to_owned(),
         };
         self.follow_target = Some(next.clone());
+        self.note_preview_focus_change(env_id, thread_id);
         if !self.open {
             return;
         }
@@ -710,6 +749,16 @@ impl ReviewWorkspace {
             return;
         };
         let key = (origin.env_id.clone(), origin.thread_id.clone());
+        if self
+            .sessions
+            .get(&key)
+            .is_some_and(|s| s.pending_delivery.is_some())
+        {
+            self.set_toast(
+                "Scope locked while delivery is pending — press Ctrl+R to reconcile first.",
+            );
+            return;
+        }
         let resolved_checkout =
             match resolve_review_checkout(client, &origin.env_id, &origin.thread_id) {
                 Ok(checkout) => checkout,

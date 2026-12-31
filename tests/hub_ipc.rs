@@ -232,14 +232,17 @@ fn hub_rejects_archive_when_shell_jobs_change_after_inspection() {
     let server = HubServer::new(&path, Vec::new())
         .with_tmux("penguins", Box::new(DynamicJobsTmux(panes.clone())));
     let handle = thread::spawn(move || server.run().unwrap());
-    for _ in 0..100 {
-        if path.exists() {
-            break;
+    // The socket path can exist before the Hub starts listening.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut client = loop {
+        match UnixSocketHubClient::connect(&path) {
+            Ok(client) => break client,
+            Err(err) if handle.is_finished() || std::time::Instant::now() >= deadline => {
+                panic!("Hub failed to start: {err}");
+            }
+            Err(_) => thread::sleep(std::time::Duration::from_millis(5)),
         }
-        thread::sleep(std::time::Duration::from_millis(5));
-    }
-
-    let mut client = UnixSocketHubClient::connect(&path).unwrap();
+    };
     // 1. Modal opens: CheckShellJobs sees no active jobs.
     let jobs = client
         .request(HubRequest::CheckShellJobs {

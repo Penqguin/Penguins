@@ -35,7 +35,8 @@ use crate::review::types::{
 };
 use merge::{
     is_identical_pending_delivery, merge_comments, merge_ui_state, merge_viewed_files,
-    preserve_unincluded_comments,
+    preserve_unincluded_comments, snapshot_already_completed,
+    validate_pending_delivery_against_record,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -350,6 +351,12 @@ pub fn record_review_action_versioned_at(
                 pending.client_message_id, pending.action
             )));
         }
+        if snapshot_already_completed(&record, &snapshot.snapshot_id) {
+            return Err(ReviewError::Conflict(format!(
+                "Review snapshot `{}` was already completed in another pane; refresh first.",
+                snapshot.snapshot_id
+            )));
+        }
         let merged_comments = match base {
             Some(b) if record.revision != b.revision => {
                 merge_comments(&b.comments, &record.comments, &remaining_comments)
@@ -415,11 +422,15 @@ pub fn begin_pending_delivery_versioned_at(
         .iter()
         .map(|comment| (comment.id.clone(), comment.clone()))
         .collect();
-    let submitted_comment_versions: BTreeMap<String, ReviewComment> = pending_comment_versions
-        .iter()
-        .filter(|(id, _)| delivery.included_comment_ids.contains(id))
-        .map(|(id, comment)| (id.clone(), comment.clone()))
-        .collect();
+    let mut submitted_comment_versions: BTreeMap<String, ReviewComment> = BTreeMap::new();
+    for id in &delivery.included_comment_ids {
+        let Some(comment) = pending_comment_versions.get(id) else {
+            return Err(ReviewError::Conflict(format!(
+                "Included comment `{id}` is missing from the submitted review state; refresh before sending."
+            )));
+        };
+        submitted_comment_versions.insert(id.clone(), comment.clone());
+    }
 
     with_file_lock(&record_path, |locked_path| {
         let mut record = read_or_init_record(
@@ -453,6 +464,14 @@ pub fn begin_pending_delivery_versioned_at(
                 existing.client_message_id, existing.action, existing.snapshot_id
             )));
         }
+
+        validate_pending_delivery_against_record(
+            &record,
+            snapshot,
+            &delivery,
+            &submitted_comment_versions,
+            base,
+        )?;
 
         ensure_snapshot_file(
             store_dir,

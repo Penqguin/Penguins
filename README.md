@@ -36,6 +36,7 @@ The TUI resumes threads, renders Markdown replies and tool activity directly int
 - **Overlays & navigation**: `Ctrl+F` (or `/threads` / `/resume`) opens a searchable thread switcher. `/skills` opens a searchable skill browser to insert `$skill`. `/project` opens the project picker (and opens automatically from an unfamiliar directory, with an action to register the current folder). `/add-project [path]` (or `/project <path>`) validates and registers an existing directory—including paths with spaces, `~`, and relative paths—or the current directory when omitted, then refreshes the project list without switching the active pane. `Ctrl+O` (or `/activity`) opens the scrollable tool & command activity split; `/activity <filters>` opens `/tree` pre-filtered to inspect cross-project activity and open owning threads (or a Side chat beside its parent).
 - **Models**: `/model` opens the model picker. Use `/model provider/model` to select directly. With no active thread, the choice applies to the next thread you start. The footer shows the selected model and the conversation's context usage when T3 Code reports it.
 - **Local parity tools**: On the local Environment (never falling back from remote Environments), Penguins exposes scrollable views for `/usage [limits|tokens|cost]` (cached subscription limits, token totals, and API-equivalent cost estimate), `/projects [list|rename <id|title> <new-title>|remove <id|title> [--force]]` (`--force` starts unchecked by default and deletes threads only when explicitly toggled and confirmed), `/workflows [list|show <run>|questions|start <wf>|resume <run>|cancel <run>|signal <run> <wait> <choice-or-json>|withdraw <run> <wait> --asked-at <ts>]` (use `askedAt=<ts>` from `/workflows questions`; pressing `r` refreshes safe read-only views and never replays writes), `/git [branches|status|diff [staged|head] [--stat] [path]]` (live `branches` via RPC on local and remote; read-only local `status`/`diff` via Hub-resolved `LocalCliOperation::Git`), `/browser open <http(s)://url>`, `/settings` (read-only `t3 status --json`), and `/theme [show|set <id|file>|clear]`. All mutating actions show the full target in an explicit confirmation modal, execute once, keep tracking in the background if dismissed with `Esc` (reporting completion or uncertainty without stealing focus), and never auto-retry on unconfirmed outcomes. These tools are also available from `Ctrl+P` without disturbing your composer draft.
+- **Thread review** — Press `Ctrl+R` or run `/review` to [inspect changes and send feedback](#thread-review) without disturbing your draft.
 - **Turn & session control**: Press `Esc` (or `/stop`) while a turn is running to interrupt it. `Ctrl+L` (or `/clear`) clears the display and redraws the header card. `Ctrl+C` clears non-empty input or quits on double press; `Ctrl+D` exits on an empty composer. Type `/help` for the full command list or `/status` for session details.
 
 Penguins streams replies and turn activity from T3 Code v0.1.13 over a local WebSocket. When a reply pauses for an approval or question, Penguins opens an inline decision/question card automatically when the composer is empty—or shows a banner above your draft so pressing `Enter` or `/requests` opens it without losing your text. Drafts stay with their Environment and Thread when you switch and are persisted across restarts in `~/.local/state/penguins/state.json` (or `$XDG_STATE_HOME/penguins/state.json` / `$PENGUINS_STATE_PATH`). If receipt is uncertain, Penguins rechecks receipt by message ID and leaves retry to you. In an existing chat, use `Alt+R` to restore the prompt into an empty composer or `Alt+D` to dismiss the warning. Check the transcript first. Sending again can duplicate work.
@@ -47,6 +48,31 @@ Closing Penguins leaves any active turn running in T3 Code; queued follow-ups he
 - The terminal's normal scrollback holds the session header card (`Penguins`), user prompts (`›`), Markdown assistant replies (`•`), and completed tool/command/file-change activity cells.
 - While a turn runs, the Thread header shows a compact spinner. The bottom bar shows current activity, elapsed time, and `esc to interrupt`, above a hairline-framed `›` composer and split contextual footer.
 - The interface uses the terminal’s palette with cyan accents and amber request highlights. The startup snowboarder uses the logo’s colors and switches to monochrome with `NO_COLOR`.
+
+## Thread review
+
+Open a local Thread with `Ctrl+R`, `/review`, the Sidebar action or a completed Turn. Review opens beside the conversation in tmux and fullscreen with `--no-tmux`. Git access is read-only. A shared worktree may include edits from other Threads or people. When Turn attribution is unavailable, the view shows the Thread comparison.
+
+Check the displayed baseline before reviewing. Use `b` to change it, or run `/review auto`, `/review branch <ref>`, `/review uncommitted` or `/review since-review`. The snapshot stays fixed until you refresh with `r`.
+
+| Keys | Action |
+| --- | --- |
+| `j` / `k`, `gg` / `G`, `Ctrl+D` / `Ctrl+U` | Move by line, jump to the ends or scroll half a page |
+| `n` / `p`, `]` / `[` | Next or previous hunk, next or previous file |
+| `Tab`, `Ctrl+B` | Switch focus, toggle the file navigator |
+| `Space`, `m` | Toggle viewed, mark viewed and advance |
+| `P`, `f` | Pin the originating Thread, toggle tmux fullscreen |
+| `/`, `?`, `Esc` | Search, show help, return |
+
+Press `c` to comment on a file or line, or select a range with `v` first. Comments accumulate in a batch. Use `Alt+S` in the comment editor to preview a single comment. Stale comments stay out of the batch unless you explicitly include their original context. You can also reattach with `a` or discard with `D`.
+
+- **Send feedback** (`s`) keeps the review open.
+- **Request changes** (`R`) finishes when T3 accepts the message, including a queued follow-up.
+- **Mark reviewed** (`M`) finishes locally without sending a message.
+
+In the preview, check the originating Thread, use `Tab` to switch between comments and text, and press `Ctrl+S` to submit. Edited preview text is session-only until submission. If receipt is uncertain, `Ctrl+R` checks delivery without resending. `Alt+D` dismisses the warning only when T3 confirms the message was rejected. If the outcome is still unknown, the delivery stays pending.
+
+Only a full review advances the Thread baseline to the snapshot you inspected. Narrow reviews preserve file progress separately. Use `X` or `/review cleanup` to trim history while keeping unfinished reviews and unresolved comments.
 
 ## Thread and navigation behavior
 
@@ -74,6 +100,7 @@ side_chat = "Ctrl+G"     # /side
 new_side_chat = "Alt+N"  # /side new
 threads = "Ctrl+F"       # /threads
 tree = "Ctrl+T"          # /tree
+review = "Ctrl+R"        # /review
 focus_left = "Alt+Left"
 focus_right = "Alt+Right"
 ```

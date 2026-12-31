@@ -92,6 +92,7 @@ impl ThreadReviewSession {
             viewed_files,
             persisted_viewed_files,
             comments,
+            pending_delivery: record.pending_delivery,
             reviewed_baseline: record.reviewed_baseline,
             newer_changes: None,
             persistence_warning,

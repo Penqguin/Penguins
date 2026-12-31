@@ -30,6 +30,10 @@ impl ReviewWorkspace {
             return ReviewAction::None;
         }
 
+        if self.review_preview.is_some() {
+            return self.handle_preview_key(key, client);
+        }
+
         if self.comment_editor.is_some() {
             let outcome = self.comment_editor.as_mut().unwrap().handle_key(key);
             match outcome {
@@ -46,6 +50,28 @@ impl ReviewWorkspace {
                             "Comment changed elsewhere; your draft is still open. Refresh or reconcile it before saving.".into(),
                         );
                     }
+                }
+                CommentEditorOutcome::SaveAndSend(draft) => {
+                    let existing_id = draft.existing_id.clone();
+                    if self.save_or_update_comment(draft) {
+                        self.comment_editor = None;
+                        let target_id = existing_id.or_else(|| {
+                            self.active_session()
+                                .and_then(|s| s.comments.last())
+                                .map(|c| c.id.clone())
+                        });
+                        if let Some(comment_id) = target_id {
+                            self.open_immediate_comment_preview(comment_id);
+                        }
+                    } else if let Some(editor) = self.comment_editor.as_mut() {
+                        editor.error = Some(
+                            "Comment changed elsewhere; your draft is still open. Refresh or reconcile it before saving.".into(),
+                        );
+                    }
+                }
+                CommentEditorOutcome::Reattach { id, .. } => {
+                    self.comment_editor = None;
+                    self.start_reattach_comment(&id);
                 }
                 CommentEditorOutcome::Delete {
                     id,
@@ -115,8 +141,15 @@ impl ReviewWorkspace {
                     self.jump_search_match(false);
                     return ReviewAction::None;
                 }
+                KeyCode::Char('r') => {
+                    return self.reconcile_active_pending(client);
+                }
                 _ => {}
             }
+        }
+
+        if alt && !ctrl && key.code == KeyCode::Char('d') {
+            return self.dismiss_active_pending(client);
         }
 
         match key.code {
@@ -148,18 +181,43 @@ impl ReviewWorkspace {
             KeyCode::Char(']') if !ctrl && !alt => self.jump_file(true),
             KeyCode::Char('[') if !ctrl && !alt => self.jump_file(false),
             KeyCode::Enter | KeyCode::Char('z') if !has_mod => {
-                self.toggle_collapse_or_open_diff(key.code == KeyCode::Enter);
+                if self.reattach_target.is_some() && key.code == KeyCode::Enter {
+                    self.apply_reattach_at_cursor();
+                } else {
+                    self.toggle_collapse_or_open_diff(key.code == KeyCode::Enter);
+                }
             }
             KeyCode::Char(' ') if !has_mod => self.toggle_viewed_current(),
             KeyCode::Char('m') if !has_mod => self.mark_viewed_and_advance(),
             KeyCode::Char('v') if !has_mod => self.toggle_visual_selection(),
-            KeyCode::Char('c') if !has_mod => self.open_comment_editor(),
+            KeyCode::Char('c') if !has_mod => {
+                if self.reattach_target.is_some() {
+                    self.apply_reattach_at_cursor();
+                } else {
+                    self.open_comment_editor();
+                }
+            }
+            KeyCode::Char('a') if !has_mod => self.start_reattach_at_cursor(),
+            KeyCode::Char('D') if !ctrl && !alt => self.discard_comment_at_cursor(),
+            KeyCode::Char('s') if !has_mod => {
+                self.open_action_preview(crate::review::ReviewActionKind::SendFeedback);
+            }
+            KeyCode::Char('R') if !ctrl && !alt => {
+                self.open_action_preview(crate::review::ReviewActionKind::RequestChanges);
+            }
+            KeyCode::Char('M') if !ctrl && !alt => {
+                self.open_action_preview(crate::review::ReviewActionKind::MarkReviewed);
+            }
             KeyCode::Char('b') if !has_mod => self.open_baseline_selector(client),
             KeyCode::Char('P') if !ctrl && !alt => self.toggle_pin(client),
             KeyCode::Char('r') if !has_mod => self.refresh_active(client),
             KeyCode::Char('X') if !ctrl && !alt => self.cleanup_active_history(),
             KeyCode::Char('f') if !has_mod => return self.trigger_fullscreen(),
             KeyCode::Esc => {
+                if self.reattach_target.is_some() {
+                    self.cancel_reattach();
+                    return ReviewAction::None;
+                }
                 if let Some(sess) = self.active_session_mut()
                     && sess.visual_anchor.take().is_some()
                 {
@@ -185,6 +243,7 @@ impl ReviewWorkspace {
             || self.help_open
             || self.baseline_menu.is_some()
             || self.comment_editor.is_some()
+            || self.review_preview.is_some()
             || self.active_error().is_some()
         {
             return ReviewAction::None;
@@ -666,6 +725,48 @@ impl ReviewWorkspace {
         } else {
             sess.visual_anchor = Some(sess.diff_cursor);
             self.set_toast("Range selection active (move with j/k, press c to comment)");
+        }
+    }
+
+    fn start_reattach_at_cursor(&mut self) {
+        let comment_id = {
+            let Some(sess) = self.active_session() else {
+                return;
+            };
+            sess.rows
+                .get(sess.diff_cursor)
+                .and_then(|row| match &row.kind {
+                    DiffRowKind::InlineComment { comment_id } => Some(comment_id.clone()),
+                    _ => None,
+                })
+        };
+        if let Some(id) = comment_id {
+            self.start_reattach_comment(&id);
+        } else {
+            self.set_toast(
+                "Move cursor onto a stale comment (or press Alt+A in its editor) to reattach.",
+            );
+        }
+    }
+
+    fn discard_comment_at_cursor(&mut self) {
+        let target = {
+            let Some(sess) = self.active_session() else {
+                return;
+            };
+            sess.rows
+                .get(sess.diff_cursor)
+                .and_then(|row| match &row.kind {
+                    DiffRowKind::InlineComment { comment_id } => {
+                        sess.comments.iter().find(|c| &c.id == comment_id).cloned()
+                    }
+                    _ => None,
+                })
+        };
+        if let Some(comment) = target {
+            let _ = self.delete_comment(&comment.id, Some(&comment));
+        } else {
+            self.set_toast("Move cursor onto a comment row to discard it.");
         }
     }
 

@@ -152,6 +152,10 @@ impl ReviewPane {
             HubEvent::FollowReviewTarget { env_id, thread_id } => {
                 self.workspace.follow_thread(&env_id, &thread_id, client);
             }
+            HubEvent::ThreadUpdated(snap) => {
+                let action = self.workspace.reconcile_pending_from_thread_snapshot(&snap);
+                self.handle_action(action, client);
+            }
             HubEvent::Notice(msg) | HubEvent::Error(msg) => {
                 self.workspace.set_toast(msg);
             }

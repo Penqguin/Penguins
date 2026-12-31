@@ -275,6 +275,13 @@ impl StandaloneHubClient {
                 text,
                 client_message_id,
             } => {
+                if env_id != self.env.id() {
+                    return Ok(HubResponse::SendOutcome(
+                        SendDispatchResult::PreWriteFailed {
+                            reason: format!("Unknown environment `{env_id}`."),
+                        },
+                    ));
+                }
                 let message_id = client_message_id
                     .filter(|id| !id.trim().is_empty())
                     .unwrap_or_else(crate::env::generate_client_message_id);
@@ -727,7 +734,17 @@ impl HubClient for StandaloneHubClient {
                 thread_id,
                 client_message_id,
                 text,
-            } => match self.env.fetch_thread(&thread_id) {
+            } => {
+                if env_id != self.env.id() {
+                    return Ok(HubResponse::SendOutcome(SendDispatchResult::Unconfirmed {
+                        env_id,
+                        thread_id,
+                        client_message_id,
+                        text,
+                        reason: "Unknown environment".into(),
+                    }));
+                }
+                match self.env.fetch_thread(&thread_id) {
                 Ok(snapshot)
                     if crate::env::correlate_sent_message(&snapshot, &client_message_id) =>
                 {
@@ -755,7 +772,8 @@ impl HubClient for StandaloneHubClient {
                     text,
                     reason: format!("Could not refresh Thread to reconcile send: {err}"),
                 })),
-            },
+            }
+            }
             HubRequest::SubmitLocalCliJob { env_id, op } => {
                 let kind = self.env.summary().kind;
                 if env_id != self.env.id() {

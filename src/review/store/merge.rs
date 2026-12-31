@@ -1,9 +1,111 @@
 //! Three-way merge and conflict/idempotency helpers for persistent Thread review state.
 
 use crate::review::types::{
-    FileVersionDigest, PendingReviewDelivery, PersistedReviewUiState, ReviewComment,
+    FileVersionDigest, PendingReviewDelivery, PersistedReviewUiState, PersistedThreadReview,
+    ReviewActionKind, ReviewComment, ReviewError, ReviewMergeBase, ReviewSnapshot,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Returns `true` when `snapshot_id` has already been finished by a completing action
+/// (`RequestChanges` or `MarkReviewed`), preventing stale panes from re-opening or re-sending.
+pub(super) fn snapshot_already_completed(
+    record: &PersistedThreadReview,
+    snapshot_id: &str,
+) -> bool {
+    record
+        .reviewed_baseline
+        .as_ref()
+        .is_some_and(|b| b.snapshot_id == snapshot_id)
+        || record
+            .narrow_completions
+            .iter()
+            .any(|c| c.snapshot_id == snapshot_id)
+        || record.history.iter().any(|entry| {
+            entry.snapshot_id == snapshot_id
+                && matches!(
+                    entry.action,
+                    Some(ReviewActionKind::RequestChanges | ReviewActionKind::MarkReviewed)
+                )
+        })
+}
+
+/// Validates under the per-identity store lock that `delivery` is not stale relative to completed
+/// snapshots, concurrent comment edits/deletes, or prior `SendFeedback` deliveries on the same
+/// snapshot.
+pub(super) fn validate_pending_delivery_against_record(
+    record: &PersistedThreadReview,
+    snapshot: &ReviewSnapshot,
+    delivery: &PendingReviewDelivery,
+    submitted_comment_versions: &BTreeMap<String, ReviewComment>,
+    base: Option<&ReviewMergeBase>,
+) -> Result<(), ReviewError> {
+    if snapshot_already_completed(record, &snapshot.snapshot_id) {
+        return Err(ReviewError::Conflict(format!(
+            "Review snapshot `{}` was already completed in another pane; refresh before sending.",
+            snapshot.snapshot_id
+        )));
+    }
+    if let Some(b) = base
+        && record.revision != b.revision
+        && record.active_snapshot_id.is_none()
+    {
+        return Err(ReviewError::Conflict(format!(
+            "Review snapshot `{}` is no longer active; refresh before sending.",
+            snapshot.snapshot_id
+        )));
+    }
+
+    let record_by_id: BTreeMap<&str, &ReviewComment> = record
+        .comments
+        .iter()
+        .map(|comment| (comment.id.as_str(), comment))
+        .collect();
+    let base_ids: BTreeSet<&str> = base
+        .into_iter()
+        .flat_map(|b| b.comments.iter().map(|c| c.id.as_str()))
+        .collect();
+    let snapshot_has_history = record
+        .history
+        .iter()
+        .any(|entry| entry.snapshot_id == snapshot.snapshot_id);
+
+    for id in &delivery.included_comment_ids {
+        let Some(submitted) = submitted_comment_versions.get(id) else {
+            return Err(ReviewError::Conflict(format!(
+                "Included comment `{id}` is missing from the submitted review state; refresh before sending."
+            )));
+        };
+        match record_by_id.get(id.as_str()) {
+            Some(current) if *current != submitted => {
+                return Err(ReviewError::Conflict(format!(
+                    "Included comment `{id}` changed in another pane; refresh and reopen the preview before sending."
+                )));
+            }
+            None if base_ids.contains(id.as_str()) || snapshot_has_history => {
+                return Err(ReviewError::Conflict(format!(
+                    "Included comment `{id}` was already delivered or deleted in another pane; refresh before sending."
+                )));
+            }
+            Some(_) | None => {}
+        }
+    }
+
+    if let Some(b) = base
+        && record.revision != b.revision
+        && delivery.included_comment_ids.is_empty()
+        && record.history.iter().any(|entry| {
+            entry.snapshot_id == snapshot.snapshot_id
+                && entry.action == Some(ReviewActionKind::SendFeedback)
+        })
+    {
+        return Err(ReviewError::Conflict(format!(
+            "Feedback was already sent for snapshot `{}` in another pane; refresh before sending again.",
+            snapshot.snapshot_id
+        )));
+    }
+
+    Ok(())
+}
 
 /// Returns `true` when `incoming` is an identical retry of `existing` (ignoring retry wall-clock
 /// timestamps while matching action, snapshot, message ID, payload, and included comments).
