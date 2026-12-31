@@ -89,6 +89,8 @@ fn frame_limits_remain_unchanged_and_encoded_chunks_stay_within_frame_limits() {
     assert_eq!(MAX_RESPONSE_FRAME_BYTES, 16 * 1024 * 1024);
 
     let limits = TransportLimits::default();
+    assert_eq!(limits.request_frame_limit, MAX_REQUEST_FRAME_BYTES);
+    assert_eq!(limits.response_frame_limit, MAX_RESPONSE_FRAME_BYTES);
     let req = HubRequest::CaptureReviewSnapshot {
         env_id: "local".into(),
         thread_id: "t1".into(),
@@ -383,22 +385,35 @@ fn server_rejects_invalid_or_overflow_request_chunks_explicitly() {
 
 #[test]
 fn client_rejects_oversized_raw_frame_tampered_chunk_and_truncated_stream() {
-    // 1. Oversized unchunked frame > MAX_RESPONSE_FRAME_BYTES
+    // 1. Oversized unchunked frame > configured response_frame_limit
     {
+        const RESPONSE_FRAME_LIMIT: usize = 4 * 1024;
         let sock = temp_sock("orr");
         let listener = UnixListener::bind(&sock).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            // Prevent UnixSocketHubClient::request from reconnecting to the listener
+            // backlog after rejecting the frame, which would mask the framing error.
+            drop(listener);
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            let oversized = vec![b'a'; MAX_RESPONSE_FRAME_BYTES + 128];
+            let oversized = vec![b'a'; RESPONSE_FRAME_LIMIT + 128];
             let _ = stream.write_all(&oversized);
             let _ = stream.write_all(b"\n");
         });
-        let mut client = UnixSocketHubClient::connect(&sock).unwrap();
+        let mut client = UnixSocketHubClient::connect(&sock)
+            .unwrap()
+            .with_transport_limits(TransportLimits {
+                response_frame_limit: RESPONSE_FRAME_LIMIT,
+                ..TransportLimits::default()
+            });
         let err = client.request(HubRequest::Ping).unwrap_err();
-        assert!(err.contains("exceeds maximum size"));
+        assert!(
+            err.contains("exceeds maximum size")
+                && err.contains(&format!("({RESPONSE_FRAME_LIMIT} bytes)")),
+            "expected oversized frame error for limit {RESPONSE_FRAME_LIMIT}, got: {err}"
+        );
         server.join().unwrap();
         let _ = std::fs::remove_file(sock);
     }
@@ -409,6 +424,7 @@ fn client_rejects_oversized_raw_frame_tampered_chunk_and_truncated_stream() {
         let listener = UnixListener::bind(&sock).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            drop(listener);
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
@@ -430,7 +446,10 @@ fn client_rejects_oversized_raw_frame_tampered_chunk_and_truncated_stream() {
         });
         let mut client = UnixSocketHubClient::connect(&sock).unwrap();
         let err = client.request(HubRequest::Ping).unwrap_err();
-        assert!(err.contains("SHA-256"));
+        assert!(
+            err.contains("SHA-256"),
+            "expected SHA-256 mismatch error, got: {err}"
+        );
         server.join().unwrap();
         let _ = std::fs::remove_file(sock);
     }
@@ -441,6 +460,7 @@ fn client_rejects_oversized_raw_frame_tampered_chunk_and_truncated_stream() {
         let listener = UnixListener::bind(&sock).unwrap();
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            drop(listener);
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
@@ -463,7 +483,10 @@ fn client_rejects_oversized_raw_frame_tampered_chunk_and_truncated_stream() {
         });
         let mut client = UnixSocketHubClient::connect(&sock).unwrap();
         let err = client.request(HubRequest::Ping).unwrap_err();
-        assert!(err.contains("closed the connection"));
+        assert!(
+            err.contains("closed the connection"),
+            "expected closed connection error, got: {err}"
+        );
         server.join().unwrap();
         let _ = std::fs::remove_file(sock);
     }

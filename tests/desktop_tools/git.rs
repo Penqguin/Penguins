@@ -600,6 +600,35 @@ fn git_fails_closed_on_partial_clone_and_unsafe_config() {
 }
 
 #[cfg(unix)]
+fn is_process_dead(pid: &str) -> bool {
+    use std::process::Stdio;
+    let status = Command::new("/bin/kill")
+        .args(["-0", pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    if !status.success() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+            Ok(stat) => stat
+                .rsplit_once(')')
+                .and_then(|(_, after_comm)| after_comm.split_whitespace().next())
+                .is_some_and(|state| matches!(state, "Z" | "X" | "x")),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn git_deadline_covers_process_tree_and_open_pipes() {
     use std::os::unix::fs::PermissionsExt;
@@ -623,9 +652,15 @@ fn git_deadline_covers_process_tree_and_open_pipes() {
         path
     };
     let pid_file = repo.path().join("grandchild.pid");
+    let tmp_pid_file = repo.path().join("grandchild.pid.tmp");
     let pipe_holder = make_script(
         "pipe-holder.sh",
-        &format!("sleep 5 & echo $! > '{}' ; exit 0", pid_file.display()),
+        &format!(
+            "sleep 5 & echo $! > '{}' && mv '{}' '{}' ; exit 0",
+            tmp_pid_file.display(),
+            tmp_pid_file.display(),
+            pid_file.display()
+        ),
     );
     let start = Instant::now();
     let res = run_local_git_query(
@@ -646,15 +681,15 @@ fn git_deadline_covers_process_tree_and_open_pipes() {
         "deadline exceeded via open pipe: {elapsed:?}"
     );
     if let Ok(pid_str) = fs::read_to_string(&pid_file) {
-        let alive = Command::new("/bin/kill")
-            .args(["-0", pid_str.trim()])
-            .status()
-            .unwrap();
-        assert!(
-            !alive.success(),
-            "grandchild pid {} should be killed",
-            pid_str.trim()
-        );
+        let pid = pid_str.trim();
+        assert!(!pid.is_empty(), "grandchild pid file should not be empty");
+        let kill_wait_deadline = Instant::now() + Duration::from_secs(2);
+        let mut dead = is_process_dead(pid);
+        while !dead && Instant::now() < kill_wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            dead = is_process_dead(pid);
+        }
+        assert!(dead, "grandchild pid {pid} should be killed");
     }
     let slow = make_script("slow-dl.sh", "sleep 5");
     let t2 = Instant::now();
